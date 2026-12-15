@@ -21,7 +21,7 @@ pub async fn search_papers(query: &str) -> Result<Vec<WebHit>> {
 
 async fn search_openalex(query: &str) -> Result<Vec<WebHit>> {
     let client = reqwest::Client::builder()
-        .user_agent("Eli-Terminal-Agent/0.1.0 (https://github.com/efoltyn/eli; research-mode)")
+        .user_agent("market-search (+https://marketsearch.dev; research-mode)")
         .build()
         .map_err(|e| Error::Provider(format!("openalex client init failed: {e}")))?;
 

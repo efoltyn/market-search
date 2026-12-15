@@ -46,7 +46,7 @@
 /// backs off on a 429 and pauses the host after three refusals in a row.
 
 const KF_CHARTS_URL: &str = "https://futures.kraken.com/api/charts/v1";
-const KF_USER_AGENT: &str = "market-search (+https://eliterminal.com)";
+const KF_USER_AGENT: &str = "market-search (+https://marketsearch.dev)";
 /// Candles per request. Asking for 20000 returned 7000 on 2026-11-12, so the
 /// pager stays at a size the API serves in full.
 const KF_PAGE: i64 = 5000;

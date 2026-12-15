@@ -151,9 +151,9 @@ fn mcp_write_response<W: std::io::Write>(out: &mut W, response: &serde_json::Val
     Ok(())
 }
 
-/// The eli-terminal wordmark, embedded so the binary is self-contained. Served at
+/// The wordmark, embedded so the binary is self-contained. Served at
 /// /favicon.ico + /favicon.png (so a connector UI fetching the domain favicon gets the
-/// eli mark instead of falling back to the ngrok-free.dev favicon) and also handed to the
+/// Market Search mark instead of falling back to the ngrok-free.dev favicon) and also handed to the
 /// client via serverInfo.icons below (MCP SEP-973, the spec-correct path).
 const FAVICON_PNG: &[u8] = include_bytes!("favicon.png");
 
@@ -176,7 +176,7 @@ fn mcp_initialize(id: serde_json::Value, request: &serde_json::Value) -> serde_j
 
     let mut server_info = json!({
         "name": "market-search",
-        "title": "eli terminal",
+        "title": "Market Search",
         "version": env!("CARGO_PKG_VERSION"),
     });
 
@@ -201,7 +201,7 @@ fn mcp_initialize(id: serde_json::Value, request: &serde_json::Value) -> serde_j
             "data:image/png;base64,{}",
             base64::engine::general_purpose::STANDARD.encode(FAVICON_PNG)
         );
-        server_info["websiteUrl"] = json!("https://eliterminal.com");
+        server_info["websiteUrl"] = json!("https://marketsearch.dev");
         server_info["icons"] =
             json!([{ "src": icon_data_uri, "mimeType": "image/png", "sizes": ["256x256"] }]);
     }
@@ -277,7 +277,7 @@ fn mcp_server_discover(id: serde_json::Value) -> serde_json::Value {
             "_meta": {
                 "io.modelcontextprotocol/serverInfo": {
                     "name": "market-search",
-                    "title": "eli terminal",
+                    "title": "Market Search",
                     "version": env!("CARGO_PKG_VERSION"),
                 }
             },

@@ -5,9 +5,9 @@
   "description": "Live markets for your agent: Kalshi and Polymarket odds, stocks, options, futures curves, bonds, FRED macro, Treasury auctions, SEC filings and central-bank data on one timeseries axis. Runs locally; no API keys.",
   "author": {
     "name": "Eli Foltyn",
-    "url": "https://eliterminal.com"
+    "url": "https://marketsearch.dev"
   },
-  "homepage": "https://eliterminal.com",
+  "homepage": "https://marketsearch.dev",
   "repository": "https://github.com/efoltyn/market-search",
   "license": "AGPL-3.0-or-later",
   "keywords": [

@@ -9,7 +9,7 @@ It runs on your own machine and fetches from your own connection. No API keys, n
 - An MCP server, started by `scripts/launch.sh`. If `market-search` is already installed it uses that binary. Otherwise it downloads the pinned release binary for your OS from GitHub, checks it against the SHA-256 written in the script, and caches it under `~/.cache/market-search/`.
 - A skill that tells the model which of the 25 data tools to use for which question, and to report a broken tool with `report_issue`.
 
-macOS and Linux (x86_64). On Windows, install with `irm https://eliterminal.com/install.ps1 | iex`.
+macOS and Linux (x86_64). On Windows, install with `irm https://marketsearch.dev/install.ps1 | iex`.
 
 ## Install
 

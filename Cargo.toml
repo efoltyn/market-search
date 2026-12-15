@@ -8,7 +8,7 @@ description = "MCP server for getting markets data into AI assistants — 25 too
 readme = "README.md"
 keywords = ["mcp", "finance", "claude", "markets", "ai"]
 categories = ["command-line-utilities", "science"]
-homepage = "https://eliterminal.com"
+homepage = "https://marketsearch.dev"
 
 [[bin]]
 name = "market-search"

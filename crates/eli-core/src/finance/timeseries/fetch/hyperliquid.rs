@@ -24,7 +24,7 @@
 /// Rate limit: 1200 weight/min per IP (info calls are 2-20 weight); 429s get backoff.
 
 const HL_INFO_URL: &str = "https://api.hyperliquid.xyz/info";
-const HL_USER_AGENT: &str = "market-search/0.2 (+https://eliterminal.com)";
+const HL_USER_AGENT: &str = "market-search/0.2 (+https://marketsearch.dev)";
 const HL_FUNDING_PAGE: usize = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

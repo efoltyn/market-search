@@ -87,7 +87,7 @@ enum Setup {
         let fm = FileManager.default
         let source = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/market-search")
         guard fm.isExecutableFile(atPath: source.path) else {
-            throw SetupFailure(message: "This copy of the app is incomplete. Download it again from eliterminal.com.", output: "missing \(source.path)")
+            throw SetupFailure(message: "This copy of the app is incomplete. Download it again from marketsearch.dev.", output: "missing \(source.path)")
         }
         let dest = helperDestination
         let binDir = dest.deletingLastPathComponent()

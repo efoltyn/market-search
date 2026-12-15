@@ -35,13 +35,13 @@ fall through if a step isn't available.
 **(a) Prebuilt binary (no Rust needed).** macOS or Linux:
 
 ```bash
-curl -fsSL https://eliterminal.com/install.sh | sh
+curl -fsSL https://marketsearch.dev/install.sh | sh
 ```
 
 Windows (PowerShell):
 
 ```powershell
-irm https://eliterminal.com/install.ps1 | iex
+irm https://marketsearch.dev/install.ps1 | iex
 ```
 
 Both install to `~/.local/bin/market-search` (Windows:

@@ -33,7 +33,7 @@
 /// sustained); 429 / 10028 "too_many_requests" get backoff.
 
 const DERIBIT_BASE: &str = "https://www.deribit.com/api/v2/public";
-const DERIBIT_USER_AGENT: &str = "market-search/0.2 (+https://eliterminal.com)";
+const DERIBIT_USER_AGENT: &str = "market-search/0.2 (+https://marketsearch.dev)";
 
 #[derive(Clone, Debug, PartialEq)]
 enum DeribitQuery {

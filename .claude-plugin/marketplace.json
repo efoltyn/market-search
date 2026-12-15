@@ -1,6 +1,6 @@
 {
   "name": "market-search",
-  "owner": { "name": "Eli Foltyn", "url": "https://eliterminal.com" },
+  "owner": { "name": "Eli Foltyn", "url": "https://marketsearch.dev" },
   "metadata": {
     "description": "Live market data for Claude: prediction-market odds, prices, macro and filings. Runs locally."
   },

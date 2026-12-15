@@ -382,7 +382,7 @@ repository. The stateless HTTP server above is the part that already exists.
 Sovereign mode would wrap it rather than replace it.
 
 For compliance-bound firms that want it deployed in their own environment,
-Eli Terminal scopes that as an engagement: **efoltyn@eliterminal.com**
+Market Search scopes that as an engagement: **efoltyn@eliterminal.com**
 (subject "Market Search self-host"). Contributions toward an open-source
 implementation are welcome at
 [github.com/efoltyn/market-search](https://github.com/efoltyn/market-search).

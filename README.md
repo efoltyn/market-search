@@ -32,13 +32,13 @@ This gives it market search: the live odds of recession on Kalshi and Polymarket
 **Mac or Linux, in a terminal:**
 
 ```bash
-curl -fsSL https://eliterminal.com/install.sh | sh
+curl -fsSL https://marketsearch.dev/install.sh | sh
 ```
 
 **Windows, in PowerShell:**
 
 ```powershell
-irm https://eliterminal.com/install.ps1 | iex
+irm https://marketsearch.dev/install.ps1 | iex
 ```
 
 Both install one binary and run `market-search setup`, which connects it to Claude Desktop, Claude Code, Cursor, VS Code, Windsurf, Codex, Gemini CLI, LM Studio and Zed. Restart the Claude app if it was open, then ask: "Plot the odds of a recession against the S&P 500 and oil this year."
@@ -55,7 +55,7 @@ gemini extensions install https://github.com/efoltyn/market-search              
 
 **Or let your AI set it up.** Paste this into Claude Code, Codex or another coding agent:
 
-> Set up market-search for me: follow https://eliterminal.com/setup
+> Set up market-search for me: follow https://marketsearch.dev/setup
 
 **From source** (Rust):
 
@@ -244,4 +244,4 @@ The MCP server only reads data. It runs the tools in its list and refuses any ot
 
 Market Search fetches data for you; it does not license or redistribute it. Government and central-bank data (SEC, Treasury, NY Fed, OFR, CFTC, EIA, ECB, BIS, BOJ, BOE) is public. Other sources (Yahoo Finance, Kalshi, Polymarket, FRED, CBOE, Binance, Kraken and others) publish terms that limit use to personal, non-commercial purposes; you are responsible for using their data within those terms. Market Search is not affiliated with any of them, and nothing it returns is investment advice. It collects nothing about you; the only thing that reaches the developer is feedback you or your agent choose to send. See [PRIVACY.md](PRIVACY.md).
 
-[eliterminal.com](https://eliterminal.com) · Licensed under [AGPL-3.0](https://www.gnu.org/licenses/agpl-3.0.html).
+[marketsearch.dev](https://marketsearch.dev) · Licensed under [AGPL-3.0](https://www.gnu.org/licenses/agpl-3.0.html).
