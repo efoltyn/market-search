@@ -1,0 +1,29 @@
+name: publish-mcp
+
+# Publishes server.json to the MCP Registry (registry.modelcontextprotocol.io).
+# Run by hand after the commit that points server.json at a new release:
+#   gh workflow run publish-mcp.yml
+# Signs in with GitHub's OIDC token, so no secret is stored.
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      VERSION: v1.8.45
+      SHA256: bc5788bfe84a5766eaed844a17116c12dc4ea1e90d840fa2fa723f7561d05a83
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mcp-publisher
+        run: |
+          curl -fsSL -o p.tar.gz "https://github.com/modelcontextprotocol/registry/releases/download/${VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          echo "${SHA256}  p.tar.gz" | sha256sum -c -
+          tar xzf p.tar.gz mcp-publisher
+      - run: ./mcp-publisher login github-oidc
+      - run: ./mcp-publisher publish
