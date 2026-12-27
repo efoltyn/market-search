@@ -346,6 +346,25 @@ fn yahoo_alias_ticker(ticker: &str) -> Option<&'static str> {
     }
 }
 
+/// One bar from `open` to `end`, built only from finer bars that finish by `end`.
+fn bar_up_to(
+    open: DateTime<Utc>,
+    bars: &[Candle],
+    step: Duration,
+    end: DateTime<Utc>,
+) -> Option<Candle> {
+    let mut inside = bars.iter().filter(|b| b.t >= open && b.t + step <= end);
+    let mut out = inside.next()?.clone();
+    out.t = open;
+    for b in inside {
+        out.h = out.h.max(b.h);
+        out.l = out.l.min(b.l);
+        out.c = b.c;
+        out.v = out.v.zip(b.v).map(|(x, y)| x + y);
+    }
+    Some(out)
+}
+
 async fn fetch_yahoo_series(
     tickers: &[String],
     start: DateTime<Utc>,
@@ -453,6 +472,49 @@ async fn fetch_yahoo_series(
                 }
 
                 candles.sort_by_key(|c| c.t);
+                // Crypto and currencies trade through a past cutoff, so the
+                // bar that contains it also holds later trades. Rebuild that
+                // bar from finer ones; without them, leave it out.
+                if (is_crypto_ticker(&ticker) || is_fx_ticker(&ticker)) && end < Utc::now() {
+                    if let Some(open) = candles.last().map(|c| c.t).filter(|t| *t + base_step > end) {
+                        let recent = Utc::now() - end < Duration::days(50);
+                        let (fine, fine_step) = if intraday {
+                            ("", Duration::zero())
+                        } else if recent {
+                            ("15m", Duration::minutes(15))
+                        } else {
+                            ("1h", Duration::hours(1))
+                        };
+                        let mut bars = Vec::new();
+                        if !fine.is_empty() && open < end {
+                            let from = time::OffsetDateTime::from_unix_timestamp(open.timestamp());
+                            if let Ok(from) = from {
+                                if let Ok(quotes) = yahoo_fetch_quotes_retry(
+                                    &request_ticker, from, end_ts, fine, true,
+                                )
+                                .await
+                                {
+                                    bars = quotes
+                                        .into_iter()
+                                        .filter_map(|q| {
+                                            Some(Candle {
+                                                t: Utc.timestamp_opt(q.timestamp as i64, 0).single()?,
+                                                o: q.open,
+                                                h: q.high,
+                                                l: q.low,
+                                                c: q.close,
+                                                v: Some(q.volume as f64),
+                                                kind: None,
+                                            })
+                                        })
+                                        .collect();
+                                }
+                            }
+                        }
+                        candles.pop();
+                        candles.extend(bar_up_to(open, &bars, fine_step, end));
+                    }
+                }
                 let candles = if requested_step == base_step {
                     candles
                 } else {
@@ -493,9 +555,23 @@ async fn fetch_yahoo_series(
 
 #[cfg(test)]
 mod tests {
-    use super::{fx_session_state, yahoo_alias_ticker, yahoo_base_interval};
-    use crate::finance::{Span, SpanUnit};
+    use super::{bar_up_to, fx_session_state, yahoo_alias_ticker, yahoo_base_interval};
+    use crate::finance::{Candle, Span, SpanUnit};
     use chrono::{Duration, TimeZone, Utc};
+
+    #[test]
+    fn a_day_cut_at_a_past_time_ignores_later_trades() {
+        let day = Utc.with_ymd_and_hms(2026, 12, 14, 0, 0, 0).unwrap();
+        let bar = |h: i64, m: i64, c: f64| Candle {
+            t: day + Duration::hours(h) + Duration::minutes(m),
+            o: c, h: c + 1.0, l: c - 1.0, c, v: Some(1.0), kind: None,
+        };
+        let bars = [bar(0, 0, 100.0), bar(21, 45, 110.0), bar(22, 0, 500.0), bar(23, 45, 5.0)];
+        let step = Duration::minutes(15);
+        let cut = bar_up_to(day, &bars, step, day + Duration::hours(22)).expect("bar");
+        assert_eq!((cut.t, cut.o, cut.h, cut.l, cut.c), (day, 100.0, 111.0, 99.0, 110.0));
+        assert!(bar_up_to(day, &[], step, day + Duration::hours(22)).is_none());
+    }
 
     #[test]
     fn yahoo_aliases_cover_discovered_energy_and_vol_tickers() {

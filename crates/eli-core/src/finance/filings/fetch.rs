@@ -2266,11 +2266,17 @@ pub async fn search_filings_fulltext(
                 qp.append_pair("from", &offset.to_string());
             }
         }
-        let resp = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| Error::Provider(format!("efts request failed: {e}")))?;
+        // EDGAR's search answers 500 at random; the same request usually works
+        // a moment later.
+        let mut resp = client.get(url.clone()).send().await;
+        for wait in [1u64, 3] {
+            if matches!(&resp, Ok(r) if !r.status().is_server_error()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+            resp = client.get(url.clone()).send().await;
+        }
+        let resp = resp.map_err(|e| Error::Provider(format!("efts request failed: {e}")))?;
         if !resp.status().is_success() {
             return Err(Error::Provider(format!(
                 "efts full-text search returned http {}",

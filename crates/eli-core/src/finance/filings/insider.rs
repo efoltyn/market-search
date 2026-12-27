@@ -1,4 +1,5 @@
 use super::super::*;
+use super::html::decode_entities;
 use super::support::{sec_client, sec_fetch_submissions, sec_lookup_cik};
 
 pub async fn fetch_insider(req: InsiderRequest, cache_dir: &Path) -> Result<InsiderResponse> {
@@ -230,8 +231,11 @@ fn parse_form4_xml(xml: &str) -> Result<Vec<InsiderTransaction>> {
     let mut transactions = Vec::new();
 
     // Extract reporting owner info
-    let owner_name = extract_xml_tag(xml, "rptOwnerName").unwrap_or_default();
-    let officer_title = extract_xml_tag(xml, "officerTitle");
+    let owner_name = extract_xml_tag(xml, "rptOwnerName")
+        .map(|v| decode_entities(&v).into_owned())
+        .unwrap_or_default();
+    let officer_title =
+        extract_xml_tag(xml, "officerTitle").map(|v| decode_entities(&v).into_owned());
     let is_director = extract_xml_tag(xml, "isDirector")
         .map(|v| v == "1" || v.to_lowercase() == "true")
         .unwrap_or(false);

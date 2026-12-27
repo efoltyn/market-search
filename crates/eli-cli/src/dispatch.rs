@@ -20,7 +20,7 @@ pub async fn run() -> Result<()> {
     // (agents script `cmd --help && next`), parse errors exit 2 with clap's
     // formatting. Routing these through anyhow printed help behind an
     // "Error:" prefix and exited 1 on every --help.
-    let cli = match Cli::try_parse() {
+    let cli = match Cli::try_parse_from(name_bare_argument(std::env::args_os().collect())) {
         Ok(cli) => cli,
         Err(e) => {
             // Real arg errors (not --help/--version) get an audit-trail line
@@ -105,5 +105,49 @@ async fn cmd_finance(cmd: FinanceCommand) -> Result<()> {
         FinanceCommand::Boj(args) => cmd_finance_boj(args).await,
         FinanceCommand::Boe(args) => cmd_finance_boe(args).await,
         FinanceCommand::Bonds(args) => cmd_finance_bonds(args).await,
+    }
+}
+
+/// `finance options NVDA` reads as `finance options --ticker NVDA`: when a finance command that
+/// takes one obvious subject is followed by a bare word, put that subject's flag in front of it.
+fn name_bare_argument(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let Some(at) = args.iter().skip(1).position(|a| a == "finance").map(|i| i + 1) else {
+        return args;
+    };
+    let flag = match args.get(at + 1).and_then(|a| a.to_str()) {
+        Some("options" | "insider" | "short" | "filings" | "sec") => "--ticker",
+        Some("timeseries" | "fundamentals") => "--tickers",
+        Some("curve") => "--commodity",
+        Some("cot") => "--query",
+        Some("bonds") => "--issuer",
+        _ => return args,
+    };
+    let bare = args
+        .get(at + 2)
+        .and_then(|a| a.to_str())
+        .is_some_and(|a| !a.is_empty() && !a.starts_with('-') && a != "help");
+    if bare {
+        args.insert(at + 2, flag.into());
+    }
+    args
+}
+
+#[cfg(test)]
+mod bare_argument_tests {
+    use super::name_bare_argument;
+
+    fn run(line: &str) -> String {
+        let args = line.split(' ').map(Into::into).collect();
+        let out: Vec<_> = name_bare_argument(args).into_iter().map(|a| a.into_string().unwrap()).collect();
+        out.join(" ")
+    }
+
+    #[test]
+    fn a_bare_subject_gets_its_flag_and_everything_else_is_left_alone() {
+        assert_eq!(run("m finance options NVDA --all"), "m finance options --ticker NVDA --all");
+        assert_eq!(run("m finance cot crude"), "m finance cot --query crude");
+        for same in ["m finance options --ticker NVDA", "m finance odds sync", "m finance curve --list", "m setup --list", "m finance"] {
+            assert_eq!(run(same), same);
+        }
     }
 }
