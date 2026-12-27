@@ -480,10 +480,12 @@ async fn cmd_web_extract(args: WebExtractArgs) -> Result<()> {
     Ok(())
 }
 
-/// Redirect JSON output files to eli_research/data/ if they're in the project root.
+/// Redirect bare-named JSON output to eli_research/data/ when that folder's parent already exists
+/// here (the research repo root). Anywhere else a bare name means the current directory.
 fn redirect_finance_output(path: std::path::PathBuf) -> std::path::PathBuf {
     // Only redirect if it's a bare filename (no directory component)
-    if path
+    if std::path::Path::new("eli_research").is_dir()
+        && path
         .parent()
         .map(|p| p == std::path::Path::new("") || p == std::path::Path::new("."))
         .unwrap_or(true)

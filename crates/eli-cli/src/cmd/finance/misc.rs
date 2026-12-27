@@ -211,7 +211,7 @@ async fn cmd_finance_filings(args: FinanceFilingsArgs) -> Result<()> {
     }
 
     let Some(ticker) = args.ticker else {
-        anyhow::bail!("--ticker is required (or use --search-text for cross-filer search)");
+        anyhow::bail!("--ticker is required, also with --accession (or use --search-text for cross-filer search)");
     };
     let ticker_for_meta = ticker.clone();
     // TOC / section / XBRL reads cache the one document they parse; they don't

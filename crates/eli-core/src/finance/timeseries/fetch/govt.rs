@@ -56,6 +56,13 @@ fn govt_symbol(ticker: &str) -> String {
         t
     };
     let upper = raw.trim().to_ascii_uppercase();
+    // A bare tenor (GOVT:2Y, GOVT:3M) means the US curve.
+    if upper.len() >= 2
+        && matches!(upper.as_bytes()[upper.len() - 1], b'Y' | b'M')
+        && upper[..upper.len() - 1].bytes().all(|b| b.is_ascii_digit())
+    {
+        return format!("US{upper}");
+    }
     if upper.contains('-') || upper.starts_with("US") || upper.len() < 3 {
         return upper;
     }
@@ -268,6 +275,8 @@ mod govt_tests {
         assert_eq!(govt_symbol("GOVT:FR10Y-FR"), "FR10Y-FR");
         assert_eq!(govt_symbol("GOVT:US10Y"), "US10Y");
         assert_eq!(govt_symbol("GOVT:US3M"), "US3M");
+        assert_eq!(govt_symbol("GOVT:2Y"), "US2Y");
+        assert_eq!(govt_symbol("GOVT:10y"), "US10Y");
         assert_eq!(govt_symbol("GOVT:JP30Y"), "JP30Y-JP");
         assert!(is_govt_ticker("GOVT:IT10Y"));
         assert!(is_govt_ticker("govt:IT10Y"));

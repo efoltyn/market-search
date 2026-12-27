@@ -152,7 +152,7 @@ struct SetupArgs {
     #[arg(long, default_value_t = false, conflicts_with_all = ["remove", "dry_run", "gui", "sec_contact"])]
     list: bool,
 
-    /// Only these apps, comma-separated or repeated: claude-desktop, claude-code, cursor, vscode, vscode-insiders, windsurf, codex, gemini-cli, lm-studio, zed.
+    /// Only these apps, comma-separated or repeated: claude-desktop, claude-code, cursor, vscode, vscode-insiders, windsurf, codex, gemini-cli, antigravity, lm-studio, zed.
     #[arg(long, value_delimiter = ',', value_name = "NAMES")]
     client: Vec<String>,
 
@@ -2090,7 +2090,7 @@ struct FinanceFilingsArgs {
     #[arg(long)]
     limit: Option<usize>,
 
-    /// Read one specific filing by accession number (e.g. 0000320193-26-000024,
+    /// Read one specific filing by accession number, with --ticker (e.g. 0000320193-26-000024,
     /// dashes optional). Overrides --forms and --limit.
     #[arg(long)]
     accession: Option<String>,

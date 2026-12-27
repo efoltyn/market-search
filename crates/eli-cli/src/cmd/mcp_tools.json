@@ -529,7 +529,7 @@
         },
         "accession": {
           "type": "string",
-          "description": "Read one specific filing by accession number (e.g. 0000320193-26-000024, dashes optional). Overrides forms/limit."
+          "description": "Read one specific filing by accession number, with ticker (e.g. 0000320193-26-000024, dashes optional). Overrides forms/limit."
         },
         "toc": {
           "type": "boolean",

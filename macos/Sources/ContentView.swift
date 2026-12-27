@@ -138,7 +138,7 @@ struct ContentView: View {
     private var choose: some View {
         VStack(alignment: .leading, spacing: 16) {
             if model.detected.isEmpty {
-                Text("No AI apps found on this Mac. Market Search works with the Claude app, Claude Code, Cursor, VS Code, Windsurf, Codex and Gemini CLI.")
+                Text("No AI apps found on this Mac. Market Search works with the Claude app, Claude Code, Cursor, VS Code, Windsurf, Codex, Gemini CLI and Antigravity.")
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Check again") { model.load() }

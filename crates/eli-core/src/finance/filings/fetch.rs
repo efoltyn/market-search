@@ -2346,6 +2346,21 @@ pub async fn search_filings_fulltext(
                         file
                     )
                 });
+            // One filing matches once per document. Keep one row per filing and
+            // list the other matching documents on it, so they don't use up the limit.
+            if let Some(prev) = results
+                .iter_mut()
+                .find(|r: &&mut serde_json::Value| !adsh.is_empty() && r["accession_number"] == adsh.as_str())
+            {
+                if let Some(u) = doc_url {
+                    if let Some(list) = prev.get_mut("other_urls").and_then(|v| v.as_array_mut()) {
+                        list.push(serde_json::json!(u));
+                    } else {
+                        prev["other_urls"] = serde_json::json!([u]);
+                    }
+                }
+                continue;
+            }
             let mut row = serde_json::json!({
                 "company": company,
                 "cik": cik,

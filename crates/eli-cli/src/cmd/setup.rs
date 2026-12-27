@@ -30,6 +30,8 @@
 //                   learn.chatgpt.com/docs/extend/mcp
 //   Gemini CLI      ~/.gemini/settings.json ($GEMINI_CLI_HOME/.gemini), {"mcpServers"}.
 //                   github.com/google-gemini/gemini-cli docs/tools/mcp-server.md
+//   Antigravity     ~/.gemini/config/mcp_config.json (app, IDE and CLI), {"mcpServers"}.
+//                   antigravity.google/docs/mcp
 //   LM Studio       ~/.lmstudio/mcp.json, Cursor's {"mcpServers"} notation. lmstudio.ai/blog/mcp
 //   Zed             ~/.config/zed/settings.json (%APPDATA%\Zed), JSON with comments;
 //                   {"context_servers": {name: {command, args}}}. "source": "custom" stopped
@@ -188,11 +190,12 @@ enum SetupClientId {
     Windsurf,
     Codex,
     Gemini,
+    Antigravity,
     LmStudio,
     Zed,
 }
 
-const SETUP_CLIENTS: [SetupClientId; 10] = [
+const SETUP_CLIENTS: [SetupClientId; 11] = [
     SetupClientId::ClaudeDesktop,
     SetupClientId::ClaudeCode,
     SetupClientId::Cursor,
@@ -201,6 +204,7 @@ const SETUP_CLIENTS: [SetupClientId; 10] = [
     SetupClientId::Windsurf,
     SetupClientId::Codex,
     SetupClientId::Gemini,
+    SetupClientId::Antigravity,
     SetupClientId::LmStudio,
     SetupClientId::Zed,
 ];
@@ -216,6 +220,7 @@ impl SetupClientId {
             SetupClientId::Windsurf => "Windsurf",
             SetupClientId::Codex => "Codex",
             SetupClientId::Gemini => "Gemini CLI",
+            SetupClientId::Antigravity => "Antigravity",
             SetupClientId::LmStudio => "LM Studio",
             SetupClientId::Zed => "Zed",
         }
@@ -232,6 +237,7 @@ impl SetupClientId {
             SetupClientId::Windsurf => "windsurf",
             SetupClientId::Codex => "codex",
             SetupClientId::Gemini => "gemini-cli",
+            SetupClientId::Antigravity => "antigravity",
             SetupClientId::LmStudio => "lm-studio",
             SetupClientId::Zed => "zed",
         }
@@ -253,6 +259,7 @@ impl SetupClientId {
             "windsurf" | "devin" | "devindesktop" => SetupClientId::Windsurf,
             "codex" | "codexcli" => SetupClientId::Codex,
             "gemini" | "geminicli" => SetupClientId::Gemini,
+            "antigravity" | "agy" => SetupClientId::Antigravity,
             "lmstudio" => SetupClientId::LmStudio,
             "zed" => SetupClientId::Zed,
             _ => return None,
@@ -273,7 +280,7 @@ impl SetupClientId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SetupFormat {
     /// `{"mcpServers": {name: {"command", "args"}}}`: Claude Desktop,
-    /// Windsurf/Devin, Gemini CLI, LM Studio.
+    /// Windsurf/Devin, Gemini CLI, Antigravity, LM Studio.
     McpServers,
     /// Cursor: the same plus `"type": "stdio"`.
     McpServersTyped,
@@ -453,6 +460,15 @@ fn setup_detect_client(env: &SetupEnv, id: SetupClientId) -> SetupClient {
             let mut probes = vec![dir.clone()];
             probes.extend(setup_find_cli(env, "gemini"));
             (dir.join("settings.json"), SetupFormat::McpServers, probes)
+        }
+        SetupClientId::Antigravity => {
+            // One file for the Antigravity app, IDE and CLI on every OS.
+            let dir = home.join(".gemini").join("config");
+            let mut probes = vec![dir.clone(), home.join(".gemini").join("antigravity")];
+            probes.extend(apps("Antigravity.app"));
+            probes.extend(win_program("Antigravity"));
+            probes.extend(setup_find_cli(env, "agy"));
+            (dir.join("mcp_config.json"), SetupFormat::McpServers, probes)
         }
         SetupClientId::LmStudio => {
             let dir = setup_lmstudio_home(env);
@@ -3075,13 +3091,14 @@ mod setup_tests {
         client
     }
 
-    const JSON_CLIENTS: [SetupClientId; 8] = [
+    const JSON_CLIENTS: [SetupClientId; 9] = [
         SetupClientId::ClaudeDesktop,
         SetupClientId::Cursor,
         SetupClientId::VsCode,
         SetupClientId::VsCodeInsiders,
         SetupClientId::Windsurf,
         SetupClientId::Gemini,
+        SetupClientId::Antigravity,
         SetupClientId::LmStudio,
         SetupClientId::Zed,
     ];
@@ -3911,6 +3928,10 @@ mod setup_tests {
             home.join(".gemini/settings.json")
         );
         assert_eq!(
+            path(SetupOs::Mac, SetupClientId::Antigravity),
+            home.join(".gemini/config/mcp_config.json")
+        );
+        assert_eq!(
             path(SetupOs::Mac, SetupClientId::Cursor),
             home.join(".cursor/mcp.json")
         );
@@ -4068,6 +4089,7 @@ mod setup_tests {
                 "windsurf",
                 "codex",
                 "gemini-cli",
+                "antigravity",
                 "lm-studio",
                 "zed"
             ]
