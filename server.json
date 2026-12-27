@@ -8,12 +8,12 @@
     "source": "github"
   },
   "websiteUrl": "https://marketsearch.dev",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/efoltyn/market-search/releases/download/v0.6.2/market-search.mcpb",
-      "fileSha256": "78bcd96c6ac87610b290010e2897cb83f8252b1bd24db047df0e8fbc136eedea",
+      "identifier": "https://github.com/efoltyn/market-search/releases/download/v0.6.3/market-search.mcpb",
+      "fileSha256": "5e744261ec2f2e6eff6204cffd8108c48db269f387876a2fce8608bb67c74eaa",
       "transport": {
         "type": "stdio"
       }

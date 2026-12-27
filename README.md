@@ -41,7 +41,7 @@ curl -fsSL https://marketsearch.dev/install.sh | sh
 irm https://marketsearch.dev/install.ps1 | iex
 ```
 
-Both install one binary and run `market-search setup`, which connects it to Claude Desktop, Claude Code, Cursor, VS Code, Windsurf, Codex, Gemini CLI, LM Studio and Zed. Restart the Claude app if it was open, then ask: "Plot the odds of a recession against the S&P 500 and oil this year."
+Both install one binary and run `market-search setup`, which connects it to Claude Desktop, Claude Code, Cursor, VS Code, Windsurf, Codex, Gemini CLI, Antigravity, LM Studio and Zed. Restart the Claude app if it was open, then ask: "Plot the odds of a recession against the S&P 500 and oil this year."
 
 **As a plugin** (macOS and Linux; adds the server plus a skill that tells the model which tool fits which question):
 
