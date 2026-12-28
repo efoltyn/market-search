@@ -1,5 +1,7 @@
 # market-search
 
+[![efoltyn/market-search MCP server](https://glama.ai/mcp/servers/efoltyn/market-search/badges/score.svg)](https://glama.ai/mcp/servers/efoltyn/market-search)
+
 Your AI has web search. Ask it about recession risk or oil, and it summarizes articles.
 
 This gives it market search: the live odds of recession on Kalshi and Polymarket, and the price of oil, as structured data it can read and line up on one axis.
