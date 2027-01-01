@@ -1,10 +1,10 @@
 # Runs the market-search MCP server over stdio (used by Glama and other
-# registries that start servers in a container). Downloads the v0.6.3 release
+# registries that start servers in a container). Downloads the v0.6.8 release
 # binary and checks it against the pinned SHA-256 before installing it.
 FROM debian:bookworm-slim
 
-ARG VERSION=v0.6.3
-ARG SHA256=298d908b96b191483c1ac9d74b34fe48d6f6b5763e4f7136c79df285bfc18801
+ARG VERSION=v0.6.8
+ARG SHA256=fa75935eeee86f3fc9a9511713658b8ff9ba3fe2e20b10c84bf503e7262ed8dd
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \

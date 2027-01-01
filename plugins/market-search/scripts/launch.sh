@@ -9,7 +9,7 @@
 # straight to the public sources (Kalshi, Polymarket, SEC, FRED, ...).
 set -eu
 
-VERSION="v0.6.3"
+VERSION="v0.6.8"
 REPO="efoltyn/market-search"
 
 for c in "${MARKET_SEARCH_BIN:-}" "$(command -v market-search 2>/dev/null || true)" "$HOME/.local/bin/market-search" "$HOME/.cargo/bin/market-search"; do
@@ -17,9 +17,9 @@ for c in "${MARKET_SEARCH_BIN:-}" "$(command -v market-search 2>/dev/null || tru
 done
 
 case "$(uname -s)-$(uname -m)" in
-  Darwin-arm64)          T=aarch64-apple-darwin;      SUM=03d55da057db327969a325f4151eefb333b09900d0623245de572027adc61cd0 ;;
-  Darwin-x86_64)         T=x86_64-apple-darwin;       SUM=040ee4d532540ca1f30c3f8e6259bb9cc15eac6cc48aa37dd830e720d5d3a6ee ;;
-  Linux-x86_64|Linux-amd64) T=x86_64-unknown-linux-gnu; SUM=298d908b96b191483c1ac9d74b34fe48d6f6b5763e4f7136c79df285bfc18801 ;;
+  Darwin-arm64)          T=aarch64-apple-darwin;      SUM=858bdedfe17c0dcb25f18e153ea04f3e9322028b30e04bbda00d2eee07b9bb38 ;;
+  Darwin-x86_64)         T=x86_64-apple-darwin;       SUM=75fad20ee8baaeb093630bbaf6b38fc766fd7cefe18119676ac27d09b60b6010 ;;
+  Linux-x86_64|Linux-amd64) T=x86_64-unknown-linux-gnu; SUM=fa75935eeee86f3fc9a9511713658b8ff9ba3fe2e20b10c84bf503e7262ed8dd ;;
   *) echo "market-search: no prebuilt binary for $(uname -s)-$(uname -m). Install with: cargo install market-search" >&2; exit 1 ;;
 esac
 
