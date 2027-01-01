@@ -7,20 +7,20 @@ Your AI has web search. Ask it about recession risk or oil, and it summarizes ar
 This gives it market search: the live odds of recession on Kalshi and Polymarket, and the price of oil, as structured data it can read and line up on one axis.
 
 ```
-> finance_odds --search "recession" --live
+> finance_odds --search "recession" --live        (Dec 31, 2026)
 
-  kalshi        36.5%  vol=82,231,200   Will there be a recession in 2026?
-  polymarket    36.5%  vol=1,824,634    US recession by end of 2026
-  kalshi        22.5%  vol=2,965,000    Will the IMF declare a global recession before 2027?
+  kalshi        28.5%  vol=1,409,996   Will there be a recession in 2027?
+  polymarket    29.5%  vol=78,526      US recession by end of 2027
 ```
 
 ```
-> finance_timeseries --tickers SPY,CL=F,^VIX,KXRECSSNBER-26 --range 30d
+> finance_timeseries --tickers SPY,CL=F,^VIX,KXRECSSNBER-27,3407418 --range 30d
 
-  SPY                          22 candles   $682 → $655   -4.0%
-  CL=F                         22 candles    $66 → $89   +33.8%
-  ^VIX                         22 candles     21 → 26    +22.5%
-  KALSHI:KXRECSSNBER-26:YES    30 candles    22% → 36%   +63.6%
+  SPY                          20 candles   $739 → $730   -1.3%
+  CL=F                         21 candles    $87 → $81    -7.3%
+  ^VIX                         21 candles     18 → 18     -3.8%
+  KALSHI:KXRECSSNBER-27:YES    30 candles    27% → 29%
+  POLYMARKET:3407418:YES       30 candles    35% → 30%
 ```
 
 25 tools, one timeseries axis. Stocks, options, futures curves, corporate bonds, government bond yields, crypto, forex, prediction markets, FRED macro, Treasury auctions, SEC filings, and central banks (Fed, ECB, BOJ, BOE, BIS). Runs on your machine. No API keys for the core data.
@@ -178,8 +178,8 @@ Just trying it? `market-search mcp share` prints a temporary link that works whi
 | `UNRATE`, `DGS10`, `CPIAUCSL` | FRED | 800,000+ macro series, no key |
 | `KF:BTC`, `KF:GOLD`, `KF:OIL`, `KF:US100` | Kraken Futures | 24/7 index candles for crypto, metals, energy and FX; `KF:US100` tracks the Nasdaq-100. `KF:BTC:TRADE` adds volume. `PYTH:` tickers return this index |
 | `BN:BTCUSDT`, `BN:BTC`, `BN:BTCUSD` | Binance (plain-USD pairs: Binance.US) | Crypto OHLCV since 2017 (Binance.US since 2019) |
-| `KXRECSSNBER-26` | Kalshi | Probability + volume candles |
-| `609655` | Polymarket | Probability + volume candles |
+| `KXRECSSNBER-27` | Kalshi | Probability + volume candles |
+| `3407418` | Polymarket | Probability + volume candles |
 | `GOVT:US10Y`, `GOVT:DE10Y`, `GOVT:JP30Y` | CNBC | Government bond yields by country and tenor, daily back to 2000 |
 | `BOND:21873SAG3:YLD` | FINRA TRACE | Corporate bond yield or price by CUSIP |
 | `NAV:OBDC`, `PNAV:FSK` | SEC XBRL | Net asset value per share, and price over NAV |
@@ -194,7 +194,7 @@ Just trying it? `market-search mcp share` prints a temporary link that works whi
 Mix them in one call:
 
 ```bash
-market-search finance timeseries --tickers SPY,DGS10,BN:BTC,KXRECSSNBER-26,609655 --range 30d
+market-search finance timeseries --tickers SPY,DGS10,BN:BTC,KXRECSSNBER-27,3407418 --range 30d
 ```
 
 ---
@@ -246,4 +246,4 @@ The MCP server only reads data. It runs the tools in its list and refuses any ot
 
 Market Search fetches data for you; it does not license or redistribute it. Government and central-bank data (SEC, Treasury, NY Fed, OFR, CFTC, EIA, ECB, BIS, BOJ, BOE) is public. Other sources (Yahoo Finance, Kalshi, Polymarket, FRED, CBOE, Binance, Kraken and others) publish terms that limit use to personal, non-commercial purposes; you are responsible for using their data within those terms. Market Search is not affiliated with any of them, and nothing it returns is investment advice. It collects nothing about you; the only thing that reaches the developer is feedback you or your agent choose to send. See [PRIVACY.md](PRIVACY.md).
 
-[marketsearch.dev](https://marketsearch.dev) · Licensed under [AGPL-3.0](https://www.gnu.org/licenses/agpl-3.0.html).
+[marketsearch.dev](https://marketsearch.dev) · [Daily market report](https://marketsearch.dev/news/) written with these tools ([RSS](https://marketsearch.dev/feed.xml)) · Licensed under [AGPL-3.0](https://www.gnu.org/licenses/agpl-3.0.html).
