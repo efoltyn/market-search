@@ -400,6 +400,55 @@ fn daily_bars_from_intraday(bars: &[Candle], after: NaiveDate, through: NaiveDat
     days.into_values().collect()
 }
 
+/// The last regular session as Yahoo's quote has it.
+struct SessionQuote {
+    at: DateTime<Utc>,
+    close: f64,
+    high: Option<f64>,
+    low: Option<f64>,
+    volume: Option<f64>,
+}
+
+async fn yahoo_session_quote(ticker: &str) -> Option<SessionQuote> {
+    let url = reqwest::Url::parse_with_params(
+        &format!("https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"),
+        &[("range", "1d"), ("interval", "1d")],
+    )
+    .ok()?;
+    let body: serde_json::Value = crate::finance::shared_client::GENERAL
+        .get(url)
+        .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let meta = body.pointer("/chart/result/0/meta")?;
+    let num = |k: &str| meta[k].as_f64().filter(|x| *x > 0.0);
+    Some(SessionQuote {
+        at: DateTime::from_timestamp(meta["regularMarketTime"].as_i64()?, 0)?,
+        close: num("regularMarketPrice")?,
+        high: num("regularMarketDayHigh"),
+        low: num("regularMarketDayLow"),
+        volume: num("regularMarketVolume"),
+    })
+}
+
+/// Give a bar built from minutes the official close, range and volume, when the
+/// quote is for the same session, after its close and not after `end`.
+fn close_with_quote(bar: &mut Candle, q: &SessionQuote, end: DateTime<Utc>) {
+    let (bar_day, _) = crate::finance::new_york_date_and_minutes(bar.t);
+    let (day, minute) = crate::finance::new_york_date_and_minutes(q.at);
+    if day != bar_day || minute < 13 * 60 || q.at > end {
+        return;
+    }
+    bar.c = q.close;
+    bar.h = bar.h.max(q.high.unwrap_or(q.close)).max(q.close);
+    bar.l = bar.l.min(q.low.unwrap_or(q.close)).min(q.close);
+    bar.v = q.volume.or(bar.v);
+}
+
 /// A notice when the window holds the week in which Yahoo's front-month index
 /// future moves to the next contract. The chain is not adjusted, so the step
 /// (about a quarter of interest, often near 1%) reads like a market move.
@@ -678,7 +727,14 @@ async fn fetch_yahoo_series(
                                 })
                             })
                             .collect();
-                            let built = daily_bars_from_intraday(&bars, after, through);
+                            let mut built = daily_bars_from_intraday(&bars, after, through);
+                            // The quote already has the closing auction, which
+                            // the five-minute bars leave out.
+                            if let Some(bar) = built.last_mut() {
+                                if let Some(q) = yahoo_session_quote(&request_ticker).await {
+                                    close_with_quote(bar, &q, end);
+                                }
+                            }
                             if !built.is_empty() {
                                 let days = built
                                     .iter()
@@ -689,7 +745,7 @@ async fn fetch_yahoo_series(
                                     ticker: ticker.clone(),
                                     stage: Some("data_quality".to_string()),
                                     message: format!(
-                                        "Yahoo had not published the daily bar for {days} yet, so it is built from 5-minute bars of the regular session. The official close and volume can differ slightly."
+                                        "Yahoo had not published the daily bar for {days} yet, so it is built from 5-minute bars of the regular session and, for the latest session, the quote's close and volume. The official bar can differ slightly."
                                     ),
                                 });
                                 candles.extend(built);
@@ -1084,4 +1140,26 @@ fn yahoo_base_interval(
         "no truthful yahoo source interval available for {} over this range",
         requested_label
     ))
+}
+
+#[cfg(test)]
+mod session_quote_tests {
+    use super::*;
+
+    #[test]
+    fn a_built_bar_takes_the_close_of_its_own_session_only() {
+        let at = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+        let bar = Candle { t: at("2026-12-31T14:30:00Z"), o: 728.3, h: 729.15, l: 718.71, c: 723.09, v: Some(4.0), kind: None };
+        let quote = |t| SessionQuote { at: at(t), close: 723.41, high: Some(729.18), low: None, volume: Some(6.0) };
+        let end = at("2027-01-01T12:00:00Z");
+        let mut b = bar.clone();
+        close_with_quote(&mut b, &quote("2026-12-31T21:00:00Z"), end);
+        assert_eq!((b.c, b.h, b.l, b.v), (723.41, 729.18, 718.71, Some(6.0)));
+        // The day before, and a close after the cutoff, change nothing.
+        for (t, end) in [("2026-12-30T21:00:00Z", end), ("2026-12-31T21:00:00Z", at("2026-12-31T20:00:00Z"))] {
+            let mut b = bar.clone();
+            close_with_quote(&mut b, &quote(t), end);
+            assert_eq!(b.c, 723.09);
+        }
+    }
 }
