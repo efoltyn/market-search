@@ -156,19 +156,31 @@ async fn request(
 ) -> Result<serde_json::Value> {
     let mut current = session(None).await?;
     let mut renewed = false;
+    let mut dropped = 0u32;
     let mut waits = [1_500u64, 4_000].into_iter();
     loop {
         let builder = match post {
             Some(body) => CLIENT.post(url).json(body),
             None => CLIENT.get(url),
         };
-        let resp = builder
+        let sent = builder
             .query(query)
             .query(&[("crumb", current.crumb.as_str())])
             .header("Cookie", &current.cookie)
             .send()
-            .await
-            .map_err(|e| Error::Provider(format!("{label}: request failed: {}", e.without_url())))?;
+            .await;
+        let resp = match sent {
+            Ok(resp) => resp,
+            // One dropped connection should not cost the caller a company.
+            Err(_) if dropped < 2 => {
+                dropped += 1;
+                tokio::time::sleep(Duration::from_millis(500 * u64::from(dropped))).await;
+                continue;
+            }
+            Err(e) => {
+                return Err(Error::Provider(format!("{label}: request failed: {}", e.without_url())))
+            }
+        };
         let status = resp.status();
         let body = resp
             .text()

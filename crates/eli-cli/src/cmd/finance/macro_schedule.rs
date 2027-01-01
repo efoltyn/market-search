@@ -79,8 +79,10 @@ async fn cmd_finance_schedule(args: FinanceScheduleArgs) -> Result<()> {
     // Cache: schedule data is static per day — 1 hour TTL.
     // Key must include ALL params that change the output.
     let fred_cache_mode = schedule_fred_cache_mode();
+    // An answer saved by an older version may hold a fault this one has fixed.
+    const PROGRAM: &str = env!("CARGO_PKG_VERSION");
     let cache_input = format!(
-        "{SCHEDULE_CACHE_SCHEMA_VERSION}|{fred_cache_mode}|{kind:?}|{start_date}|{end_date}|{macro_profile:?}|{min_market_cap:?}|{time_filter:?}|{:?}|{}",
+        "{SCHEDULE_CACHE_SCHEMA_VERSION}|{PROGRAM}|{fred_cache_mode}|{kind:?}|{start_date}|{end_date}|{macro_profile:?}|{min_market_cap:?}|{time_filter:?}|{:?}|{}",
         &args.ticker, args.major,
     );
 

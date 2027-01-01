@@ -97,6 +97,10 @@ async fn fetch_schedule_window(
             Err(_) => warn.push("official macro supplemental: timed out".to_string()),
         }
 
+        if !crate::finance::credentials::has_fred_api_configuration_hint() {
+            warn.push("weekly jobless claims, JOLTS, industrial production and other releases that only FRED lists are not included, because no FRED API key is set (free at fred.stlouisfed.org/docs/api/api_key.html, then set FRED_API_KEY)".to_string());
+        }
+
         // BEA events first (reliable, exact times).
         match bea_res {
             Ok(Ok(rows)) => merge_macro_events(&mut m_events, rows),

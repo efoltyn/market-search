@@ -72,6 +72,7 @@ async fn fetch_official_major_macro(
 ) -> Result<(Vec<MacroScheduleEvent>, Vec<MacroScheduleDay>, Vec<String>)> {
     let mut events = Vec::new();
     let mut warnings = Vec::new();
+    let mut unread = false;
     let years: BTreeSet<i32> = (start_date.year()..=end_date.year()).collect();
 
     for year in years {
@@ -97,9 +98,12 @@ async fn fetch_official_major_macro(
                 events.append(&mut parsed);
                 warnings.append(&mut parse_warnings);
             }
-            Err(err) => warnings.push(format!(
+            Err(err) => {
+                unread = true;
+                warnings.push(format!(
                 "INCOMPLETE macro calendar: the {year} dates for CPI, jobs, PPI, PCE, GDP, retail sales and housing could not be read, so a missing release here does not mean none is due ({err}). Installing poppler (pdftotext) fixes it"
-            )),
+                ))
+            }
         }
     }
 
@@ -119,7 +123,8 @@ async fn fetch_official_major_macro(
         .map(|(date, release_count)| MacroScheduleDay { date, release_count })
         .collect::<Vec<_>>();
 
-    if events.is_empty() && !warnings.is_empty() {
+    // No events from a schedule that was read is a quiet window, not a failure.
+    if events.is_empty() && unread {
         return Err(Error::Provider(warnings.join("; ")));
     }
 
@@ -130,6 +135,15 @@ async fn fetch_official_major_macro(
 /// `principal_indicators_pdf_url`, January to December.
 fn built_in_major_schedule(year: i32) -> Option<&'static str> {
     match year {
+        2026 => Some(
+            "The Employment Situation 9 6 6 3 8 5 2 7 4 2 6 4\n\
+             Producer Price Indexes 14 12 12 14 13 11 15 13 10 15 13 15\n\
+             Consumer Price Index 13 11 11 10 12 10 14 12 11 14 10 10\n\
+             Personal Income and Outlays 29 26 27 30 28 25 30 26 30 29 25 23\n\
+             Gross Domestic Product 29 26 27 30 28 25 30 26 30 29 25 23\n\
+             Advance Monthly Sales for Retail and Food Services 15 17 16 16 14 17 16 14 16 15 17 16\n\
+             New Residential Construction 21 18 17 17 19 16 17 18 17 20 18 17\n",
+        ),
         2027 => Some(
             "The Employment Situation 8 5 5 2 7 4 2 6 3 8 5 3\n\
              Producer Price Indexes 14 12 12 14 13 11 15 10 10 15 12 15\n\
@@ -365,18 +379,23 @@ DEPT                   AGENCY/INDICATORS                                        
 
     #[test]
     fn the_built_in_schedule_reads_like_the_pdf() {
-        let day = |m, d| chrono::NaiveDate::from_ymd_opt(2027, m, d).unwrap();
-        let text = built_in_major_schedule(2027).unwrap();
-        let (events, warnings) =
-            build_official_major_events_from_text(2027, text, day(1, 1), day(12, 31));
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(events.len(), 7 * 12);
-        assert!(events.iter().any(|e| e.title == "Consumer Price Index" && e.date == "2027-01-13"));
-        assert!(events.iter().any(|e| e.title == "The Employment Situation" && e.date == "2027-12-03"));
-        // Every date is a weekday, which a shifted column would break.
-        for e in &events {
-            let d = chrono::NaiveDate::parse_from_str(&e.date, "%Y-%m-%d").unwrap();
-            assert!(d.weekday().num_days_from_monday() < 5, "{} {}", e.title, e.date);
+        for (year, cpi, jobs) in [
+            (2026, "2026-12-10", "2026-12-04"),
+            (2027, "2027-01-13", "2027-12-03"),
+        ] {
+            let day = |m, d| chrono::NaiveDate::from_ymd_opt(year, m, d).unwrap();
+            let text = built_in_major_schedule(year).unwrap();
+            let (events, warnings) =
+                build_official_major_events_from_text(year, text, day(1, 1), day(12, 31));
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(events.len(), 7 * 12);
+            assert!(events.iter().any(|e| e.title == "Consumer Price Index" && e.date == cpi));
+            assert!(events.iter().any(|e| e.title == "The Employment Situation" && e.date == jobs));
+            // Every date is a weekday, which a shifted column would break.
+            for e in &events {
+                let d = chrono::NaiveDate::parse_from_str(&e.date, "%Y-%m-%d").unwrap();
+                assert!(d.weekday().num_days_from_monday() < 5, "{} {}", e.title, e.date);
+            }
         }
     }
 

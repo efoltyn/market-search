@@ -32,7 +32,7 @@
         },
         "end": {
           "type": "string",
-          "description": "Explicit window end (RFC3339 or YYYY-MM-DD). Must be used with start."
+          "description": "Explicit window end (RFC3339, or YYYY-MM-DD for the end of that day UTC). Must be used with start."
         },
         "provider": {
           "type": "string",

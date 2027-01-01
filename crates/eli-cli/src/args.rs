@@ -2230,7 +2230,7 @@ struct FinanceTimeseriesArgs {
     #[arg(long)]
     start: Option<String>,
 
-    /// Explicit window end (RFC3339 or YYYY-MM-DD). Must be used with --start.
+    /// Explicit window end (RFC3339, or YYYY-MM-DD for the end of that day UTC). Must be used with --start.
     #[arg(long)]
     end: Option<String>,
 
