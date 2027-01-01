@@ -2411,6 +2411,7 @@ fn ibkr_duration_for_span(span: &Span) -> Result<HistoricalDuration> {
         ))
     })?;
     match span.unit {
+        SpanUnit::Second => Ok(HistoricalDuration::seconds(value)),
         SpanUnit::Minute => value
             .checked_mul(60)
             .map(HistoricalDuration::seconds)

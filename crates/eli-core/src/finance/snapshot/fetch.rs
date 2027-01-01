@@ -212,7 +212,8 @@ pub async fn fetch_snapshot(req: SnapshotRequest) -> Result<SnapshotResponse> {
         | ProviderKind::Cboe
         | ProviderKind::Hyperliquid
         | ProviderKind::Deribit
-        | ProviderKind::KrakenFutures => {
+        | ProviderKind::KrakenFutures
+        | ProviderKind::Brti => {
             return Err(Error::InvalidInput(format!(
                 "{:?} provider does not support snapshot (use timeseries)",
                 provider

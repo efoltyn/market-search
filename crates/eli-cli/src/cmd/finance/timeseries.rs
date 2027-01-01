@@ -1105,7 +1105,9 @@ async fn cmd_finance_timeseries(args: FinanceTimeseriesArgs) -> Result<()> {
         eli_core::finance::ProviderKind::Fred
     ) && matches!(
         granularity.unit,
-        eli_core::finance::SpanUnit::Minute | eli_core::finance::SpanUnit::Hour
+        eli_core::finance::SpanUnit::Second
+            | eli_core::finance::SpanUnit::Minute
+            | eli_core::finance::SpanUnit::Hour
     );
     let main_granularity = if fred_granularity_downgraded {
         eli_core::finance::Span {
@@ -1830,6 +1832,7 @@ enum ExtraProvider {
     Hyperliquid,
     Deribit,
     KrakenFutures,
+    Brti,
 }
 
 impl ExtraProvider {
@@ -1855,6 +1858,8 @@ impl ExtraProvider {
             Some(Self::Deribit)
         } else if f::is_kraken_futures_ticker(ticker) {
             Some(Self::KrakenFutures)
+        } else if f::is_brti_ticker(ticker) {
+            Some(Self::Brti)
         } else {
             None
         }
@@ -1872,6 +1877,7 @@ impl ExtraProvider {
             "hl" | "hyperliquid" => Self::Hyperliquid,
             "deribit" => Self::Deribit,
             "kf" | "kraken_futures" | "kraken-futures" | "krakenfutures" => Self::KrakenFutures,
+            "brti" => Self::Brti,
             _ => return None,
         })
     }
@@ -1889,6 +1895,7 @@ impl ExtraProvider {
             Self::Hyperliquid => K::Hyperliquid,
             Self::Deribit => K::Deribit,
             Self::KrakenFutures => K::KrakenFutures,
+            Self::Brti => K::Brti,
         }
     }
 
@@ -1904,6 +1911,7 @@ impl ExtraProvider {
             Self::Hyperliquid => "hyperliquid",
             Self::Deribit => "deribit",
             Self::KrakenFutures => "kraken_futures",
+            Self::Brti => "brti_estimate",
         }
     }
 }
@@ -2194,6 +2202,20 @@ fn parse_prediction_market_ticker(raw: &str) -> Option<PredictionMarketRequest> 
         return Some(PredictionMarketRequest {
             provider: PredictionMarketProvider::Polymarket,
             market: market.to_string(),
+            side,
+        });
+    }
+
+    // A bare series name (KXBTC15M) has no dash; no other source uses KX names.
+    let (name, _) = trimmed.split_once(':').unwrap_or((trimmed, ""));
+    if name.len() > 4
+        && name.starts_with("KX")
+        && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    {
+        let (key, side) = split_prediction_market_side(trimmed)?;
+        return Some(PredictionMarketRequest {
+            provider: PredictionMarketProvider::Kalshi,
+            market: format!("SERIES:{key}"),
             side,
         });
     }
@@ -3579,6 +3601,13 @@ async fn fetch_kalshi_series_batch(
 
     let mut facts: std::collections::HashMap<String, serde_json::Value> =
         std::collections::HashMap::new();
+    if w.requested_seconds < 60 {
+        errors.extend(requests.iter().map(|r| eli_core::finance::TimeseriesError {
+            ticker: prediction_market_request_label(r),
+            stage: Some("granularity_downgrade".to_string()),
+            message: "Kalshi publishes candles of 1 minute and up; these are 1-minute candles".to_string(),
+        }));
+    }
     let requests = expand_kalshi_series(&client, requests, &w, &mut facts, &mut errors).await;
     let mut tickers: Vec<String> = Vec::new();
     for req in &requests {
@@ -4917,6 +4946,10 @@ mod timeseries_tests {
     fn a_series_request_and_fees_are_understood() {
         let req = parse_prediction_market_ticker("kalshi:series:kxbtc15m:no").unwrap();
         assert_eq!(req.market, "SERIES:KXBTC15M");
+        let bare = parse_prediction_market_ticker("KXBTC15M").unwrap();
+        assert_eq!(bare.market, "SERIES:KXBTC15M");
+        let market = parse_prediction_market_ticker("KXFED-27JAN-T4.00").unwrap();
+        assert!(!market.market.starts_with("SERIES:"));
         assert!(matches!(req.side, PredictionMarketSide::No));
         let fees = KalshiFees::from_series(&serde_json::json!({
             "fee_type": "quadratic_with_maker_fees", "fee_multiplier": 1

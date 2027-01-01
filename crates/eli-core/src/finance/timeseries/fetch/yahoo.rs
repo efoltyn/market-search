@@ -242,6 +242,12 @@ fn is_futures_ticker(ticker: &str) -> bool {
     ticker.trim().to_ascii_uppercase().ends_with("=F")
 }
 
+/// One contract rather than the front-month chain: ESH27.CME, CLG27.NYM.
+fn is_dated_future(ticker: &str) -> bool {
+    let t = ticker.trim().to_ascii_uppercase();
+    [".CME", ".CBT", ".NYM", ".CMX", ".NYB"].iter().any(|x| t.ends_with(x))
+}
+
 fn is_fx_ticker(ticker: &str) -> bool {
     ticker.trim().to_ascii_uppercase().ends_with("=X")
 }
@@ -528,16 +534,43 @@ async fn fetch_yahoo_series(
                     }
                 }
                 let mut notices = Vec::new();
-                let quotes = yahoo_fetch_quotes_retry(
-                    &request_ticker,
-                    start_ts,
-                    end_ts,
-                    interval,
-                    include_prepost,
-                    3,
-                )
-                .await
-                .map_err(|err| TimeseriesError {
+                // Since December 2026 Yahoo answers a futures request for a
+                // week or less of bars under an hour with no bars, and the same
+                // request over a longer window in full. Ask for the longer one
+                // first; bars outside the window are dropped below.
+                let mut fetched = None;
+                if intraday
+                    && base_step_seconds < 3600
+                    && (is_futures_ticker(&request_ticker) || is_dated_future(&request_ticker))
+                {
+                    // 1m bars come at most 8 days at a time.
+                    let days = if base_step_seconds < 120 { 8 } else { 14 };
+                    let wide = end_ts - time::Duration::days(days);
+                    if wide < start_ts {
+                        fetched = yahoo_fetch_quotes_retry(
+                            &request_ticker, wide, end_ts, interval, include_prepost, 2,
+                        )
+                        .await
+                        .ok()
+                        .filter(|q| !q.is_empty())
+                        .map(Ok);
+                    }
+                }
+                let fetched = match fetched {
+                    Some(found) => found,
+                    None => {
+                        yahoo_fetch_quotes_retry(
+                            &request_ticker,
+                            start_ts,
+                            end_ts,
+                            interval,
+                            include_prepost,
+                            3,
+                        )
+                        .await
+                    }
+                };
+                let quotes = fetched.map_err(|err| TimeseriesError {
                     ticker: ticker.clone(),
                     stage: Some("fetch".to_string()),
                     message: err.to_string(),

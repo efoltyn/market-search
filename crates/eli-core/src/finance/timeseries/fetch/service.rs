@@ -9,6 +9,21 @@ pub async fn fetch_timeseries(
         ));
     }
 
+    // Bars shorter than a minute exist only on Binance and in the BRTI estimate
+    // built from it. Everything else gets its finest bars and a notice.
+    let mut req = req;
+    let asked = req.granularity;
+    let seconds_bars = asked.approx_duration() < Duration::minutes(1);
+    let no_seconds_here = seconds_bars
+        && !matches!(req.provider, ProviderKind::Binance | ProviderKind::Brti | ProviderKind::Mock);
+    if no_seconds_here {
+        req.granularity = Span { n: 1, unit: SpanUnit::Minute };
+    } else if seconds_bars && req.range.approx_duration() > Duration::hours(SUB_MINUTE_MAX_HOURS) {
+        return Err(Error::InvalidInput(format!(
+            "bars shorter than 1 minute cover at most {SUB_MINUTE_MAX_HOURS} hours per call; shorten the window or use 1m"
+        )));
+    }
+
     let max_points = req.max_points_per_ticker.map(|v| v.max(2));
 
     let now = Utc::now();
@@ -74,7 +89,7 @@ pub async fn fetch_timeseries(
         .map_err(|e| Error::Provider(format!("cache dir create failed: {e}")))?;
 
     let generated_at = Utc::now();
-    let (series, errors) = match req.provider {
+    let (series, mut errors) = match req.provider {
         ProviderKind::Mock => (generate_mock_series(&tickers, start, end, step), Vec::new()),
         ProviderKind::Yahoo => {
             fetch_yahoo_series(&tickers, start, end, req.granularity, max_points).await?
@@ -94,6 +109,7 @@ pub async fn fetch_timeseries(
         ProviderKind::Ibkr => crate::finance::fetch_ibkr_timeseries(&req).await?,
         ProviderKind::Pyth => fetch_pyth_series(&tickers, start, end, req.granularity).await?,
         ProviderKind::Binance => fetch_binance_series(&tickers, start, end, req.granularity).await?,
+        ProviderKind::Brti => fetch_brti_series(&tickers, start, end, req.granularity).await?,
         ProviderKind::Govt => fetch_govt_series(&tickers, start, end, req.granularity).await?,
         ProviderKind::Secnav => {
             // Same User-Agent resolution as finance_filings: config `sec_user_agent`
@@ -133,6 +149,16 @@ pub async fn fetch_timeseries(
         }
     };
 
+    if no_seconds_here {
+        errors.extend(series.iter().map(|s| TimeseriesError {
+            ticker: s.ticker.clone(),
+            stage: Some("granularity_downgrade".to_string()),
+            message: format!(
+                "no source has {} bars for {}; these are 1-minute bars. Bars of seconds exist for BN: pairs (BN:BTCUSDT) and BRTI:BTC",
+                asked.to_string_compact(), s.ticker
+            ),
+        }));
+    }
     if !errors.is_empty() {
         let valid_tickers: Vec<String> = series.iter().map(|s| s.ticker.clone()).collect();
         // Partial failure: return whatever series succeeded alongside the errors.

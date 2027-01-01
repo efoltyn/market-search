@@ -4,6 +4,7 @@ pub use fetch::build_snapshot_analytics;
 pub use fetch::build_timeseries_analytics;
 pub use fetch::fetch_timeseries;
 pub use fetch::is_binance_ticker;
+pub use fetch::is_brti_ticker;
 pub use fetch::is_govt_ticker;
 pub use fetch::{finra_bond_lookup_id, finra_bond_search, is_finra_bond_ticker, BondRef};
 pub use fetch::{is_buyback_ticker, is_nyfed_ticker, is_ofr_ticker};

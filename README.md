@@ -183,8 +183,9 @@ Just trying it? `market-search mcp share` prints a temporary link that works whi
 | `AAPL`, `SPY`, `CL=F`, `BTC-USD` | Yahoo Finance | Stocks, ETFs, futures, crypto, FX |
 | `UNRATE`, `DGS10`, `CPIAUCSL` | FRED | 800,000+ macro series, no key |
 | `KF:BTC`, `KF:GOLD`, `KF:OIL`, `KF:US100` | Kraken Futures | 24/7 index candles for crypto, metals, energy and FX; `KF:US100` tracks the Nasdaq-100. `KF:BTC:TRADE` adds volume. `PYTH:` tickers return this index |
-| `BN:BTCUSDT`, `BN:BTC`, `BN:BTCUSD` | Binance (plain-USD pairs: Binance.US) | Crypto OHLCV since 2017 (Binance.US since 2019) |
+| `BN:BTCUSDT`, `BN:BTC`, `BN:BTCUSD` | Binance (plain-USD pairs: Binance.US) | Crypto OHLCV since 2017 (Binance.US since 2019), from 1-second bars up |
 | `USDVND`, `USD/VND` | Yahoo Finance | Exchange rates, emerging-market currencies included |
+| `BRTI:BTC`, `BRTI:BTC:SETTLE` | Kalshi + Binance | The index Kalshi's crypto markets settle on: the published 15-minute averages, and an estimate between them down to 1-second bars |
 | `KXRECSSNBER-27` | Kalshi | Probability + volume candles. `:BID` and `:ASK` give the quotes over time |
 | `KALSHI:SERIES:KXBTC15M` | Kalshi | Every market of a recurring series that closed in the window, with strike and result |
 | `3407418` | Polymarket | Probability + volume candles |

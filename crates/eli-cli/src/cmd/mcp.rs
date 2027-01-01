@@ -475,6 +475,24 @@ async fn mcp_tools_call_inner(id: serde_json::Value, request: &serde_json::Value
         }
     }
 
+    // `out` saves the data where the caller wants it. Only a client on this
+    // machine may name a path: over HTTP the files would be someone else's.
+    let save_to = match args.get("out").and_then(|o| o.as_str()).map(str::trim) {
+        Some(raw) if !raw.is_empty() && tool_name == "finance_timeseries" => {
+            match mcp_check_out_path(raw, full_output) {
+                Ok(path) => Some(path),
+                Err(e) => {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": format!("Invalid arguments: {e}") }
+                    })
+                }
+            }
+        }
+        _ => None,
+    };
+
     let cli_args = match mcp_build_cli_args(&tool_name, &args) {
         Ok(a) => a,
         Err(e) => {
@@ -552,7 +570,7 @@ async fn mcp_tools_call_inner(id: serde_json::Value, request: &serde_json::Value
                 } else {
                     output
                 }
-            } else if output.len() <= INLINE_THRESHOLD {
+            } else if output.len() <= INLINE_THRESHOLD && save_to.is_none() {
                 // Small outputs: return inline (yield_curve, rate_path, auctions, etc.)
                 output
             } else {
@@ -563,8 +581,23 @@ async fn mcp_tools_call_inner(id: serde_json::Value, request: &serde_json::Value
 
                 // Save (cleaned) output to file
                 let ts = chrono::Utc::now().timestamp_millis();
-                let path = mcp_scratch_path(&format!("eli_{tool_name}_{ts}.json"));
-                let saved = std::fs::write(&path, save_data).is_ok();
+                let (path, saved) = match &save_to {
+                    Some(path) => {
+                        if let Err(e) = mcp_write_new(path, save_data) {
+                            return json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32603, "message": format!("could not save to {}: {e}", path.display()) }
+                            });
+                        }
+                        (path.display().to_string(), true)
+                    }
+                    None => {
+                        let path = mcp_scratch_path(&format!("eli_{tool_name}_{ts}.json"));
+                        let saved = std::fs::write(&path, save_data).is_ok();
+                        (path, saved)
+                    }
+                };
 
                 // Build per-tool compact summary
                 let summary = mcp_build_summary(&tool_name, &output);
@@ -615,6 +648,37 @@ async fn mcp_tools_call_inner(id: serde_json::Value, request: &serde_json::Value
             "error": { "code": -32603, "message": format!("Tool execution failed: {e}") }
         }),
     }
+}
+
+/// A path a local client may save to: absolute, a new .json file, in a folder
+/// that exists. An existing file is never replaced.
+fn mcp_check_out_path(raw: &str, remote: bool) -> anyhow::Result<std::path::PathBuf> {
+    if remote {
+        anyhow::bail!("out works only when market-search runs on your own machine over stdio; here the data is already in the response");
+    }
+    let path = std::path::PathBuf::from(raw);
+    if !path.is_absolute() {
+        anyhow::bail!("out must be an absolute path");
+    }
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+        anyhow::bail!("out must end in .json");
+    }
+    if !path.parent().is_some_and(|dir| dir.is_dir()) {
+        anyhow::bail!("the folder of out does not exist");
+    }
+    if path.symlink_metadata().is_ok() {
+        anyhow::bail!("{} already exists; choose a new file name", path.display());
+    }
+    Ok(path)
+}
+
+fn mcp_write_new(path: &std::path::Path, data: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?
+        .write_all(data.as_bytes())
 }
 
 /// Where large stdio tool outputs are saved. `/tmp` on Unix (stable, short
@@ -808,7 +872,7 @@ fn mcp_bars_per_year(candles: &[serde_json::Value], source: Option<&str>) -> f64
         s.starts_with("binance")
             || matches!(
                 s,
-                "kraken_futures" | "hyperliquid" | "deribit" | "kalshi" | "polymarket"
+                "brti_estimate" | "kraken_futures" | "hyperliquid" | "deribit" | "kalshi" | "polymarket"
             )
     });
     // 1970-01-01 was a Thursday, so day 2 of the epoch was a Saturday.
@@ -3848,6 +3912,22 @@ mod mcp_tool_tests {
         mcp_mark_modern_result("tools/list", &mut list);
         assert_eq!(list["result"]["resultType"], "complete");
         assert_eq!(list["result"]["ttlMs"], MCP_LIST_TTL_MS);
+    }
+
+    #[test]
+    fn mcp_out_saves_only_new_local_json_files() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("ms_out_{}.json", std::process::id()));
+        let raw = path.display().to_string();
+        assert!(mcp_check_out_path(&raw, true).is_err());
+        assert!(mcp_check_out_path("relative.json", false).is_err());
+        assert!(mcp_check_out_path(&dir.join("x.sh").display().to_string(), false).is_err());
+        assert_eq!(mcp_check_out_path(&raw, false).unwrap(), path);
+        mcp_write_new(&path, "{}").unwrap();
+        assert!(mcp_check_out_path(&raw, false).is_err());
+        assert!(mcp_write_new(&path, "[]").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

@@ -63,6 +63,8 @@ pub enum ProviderKind {
     /// Kraken Futures public charts (index, mark and trade candles, 24/7) — KF: prefix.
     #[serde(rename = "kraken_futures")]
     KrakenFutures,
+    /// Estimate of the index Kalshi's crypto markets settle on, and its published averages — BRTI: prefix.
+    Brti,
 }
 
 impl Default for ProviderKind {
@@ -74,6 +76,7 @@ impl Default for ProviderKind {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum SpanUnit {
+    Second,
     Minute,
     Hour,
     Day,
@@ -121,6 +124,7 @@ impl Span {
 
         let unit_raw = s[split_at..].trim();
         let unit = match unit_raw {
+            "s" | "sec" | "secs" | "second" | "seconds" => SpanUnit::Second,
             "m" | "min" | "mins" | "minute" | "minutes" => SpanUnit::Minute,
             "h" | "hr" | "hrs" | "hour" | "hours" => SpanUnit::Hour,
             "d" | "day" | "days" => SpanUnit::Day,
@@ -129,7 +133,7 @@ impl Span {
             "y" | "yr" | "yrs" | "year" | "years" => SpanUnit::Year,
             _ => {
                 return Err(FinanceTypesError::InvalidInput(format!(
-                    "invalid span unit '{unit_raw}' (expected m|min,h,d,w,mo,y)"
+                    "invalid span unit '{unit_raw}' (expected s,m|min,h,d,w,mo,y)"
                 )));
             }
         };
@@ -140,6 +144,7 @@ impl Span {
     /// Approximate duration for sizing/limits.
     pub fn approx_duration(&self) -> Duration {
         match self.unit {
+            SpanUnit::Second => Duration::seconds(self.n),
             SpanUnit::Minute => Duration::minutes(self.n),
             SpanUnit::Hour => Duration::hours(self.n),
             SpanUnit::Day => Duration::days(self.n),
@@ -151,6 +156,7 @@ impl Span {
 
     pub fn to_string_compact(&self) -> String {
         let suffix = match self.unit {
+            SpanUnit::Second => "s",
             SpanUnit::Minute => "min",
             SpanUnit::Hour => "h",
             SpanUnit::Day => "d",

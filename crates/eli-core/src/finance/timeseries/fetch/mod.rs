@@ -9,6 +9,7 @@ include!("fred.rs");
 include!("pyth.rs");
 include!("fed_h15.rs");
 include!("binance.rs");
+include!("brti.rs");
 include!("govt.rs");
 include!("finra_bonds.rs");
 include!("ust_buyback.rs");
