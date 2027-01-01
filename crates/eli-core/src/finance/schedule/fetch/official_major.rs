@@ -66,6 +66,9 @@ fn principal_indicators_pdf_url(year: i32) -> String {
     )
 }
 
+const PDF_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(SCHEDULE_HTTP_TIMEOUT_SECS / 3);
+
 async fn fetch_official_major_macro(
     start_date: chrono::NaiveDate,
     end_date: chrono::NaiveDate,
@@ -79,7 +82,17 @@ async fn fetch_official_major_macro(
         // pdftotext is missing from most containers. The dates are published a
         // year ahead, so a copy travels with the program for when the PDF
         // cannot be read.
-        let text = match fetch_principal_indicators_layout_text(year).await {
+        // The caller gives up on this whole step after
+        // SCHEDULE_HTTP_TIMEOUT_SECS, so a slow PDF has to be dropped before that.
+        let live = tokio::time::timeout(
+            PDF_TIMEOUT,
+            fetch_principal_indicators_layout_text(year),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(Error::Provider(format!("no answer in {} seconds", PDF_TIMEOUT.as_secs())))
+        });
+        let text = match live {
             Err(err) => match built_in_major_schedule(year) {
                 Some(copy) => {
                     warnings.push(format!(

@@ -988,6 +988,18 @@ pub async fn fetch_options(req: OptionsRequest) -> Result<OptionsResponse> {
         .map(|c| convert_contract(c, "put"))
         .collect();
 
+    // Before the filters below, which can drop the strikes parity needs.
+    let greeks = if req.summary_only {
+        None
+    } else {
+        let rate = crate::finance::fundamentals::fetch::fetch_live_price("^IRX")
+            .await
+            .map(|(percent, _, _)| percent / 100.0)
+            .filter(|r| (0.0..0.25).contains(r))
+            .unwrap_or(0.0);
+        greeks_inputs(&calls, &puts, underlying_price, rate, Utc::now())
+    };
+
     // Filter by option type if specified
     if let Some(ref opt_type) = req.option_type {
         let t = opt_type.trim().to_lowercase();
@@ -1166,6 +1178,25 @@ pub async fn fetch_options(req: OptionsRequest) -> Result<OptionsResponse> {
     };
 
     maybe_overlay_ibkr_options(&req, &mut response).await?;
+    if let Some(inputs) = greeks {
+        let c = add_greeks(&inputs, &mut response.calls);
+        let p = add_greeks(&inputs, &mut response.puts);
+        let (mid, last) = (c.0 + p.0, c.1 + p.1);
+        if mid + last > 0 {
+            let basis = match (mid, last) {
+                (_, 0) => "the bid/ask midpoint".to_string(),
+                (0, _) => "the last trade, because nothing is quoted now (market closed); a contract that last traded long ago can be off".to_string(),
+                _ => format!("the bid/ask midpoint for {mid} contracts and the last trade for the {last} with no quote, which can be old"),
+            };
+            response.note = merge_notes(
+                response.note.take(),
+                Some(format!(
+                    "Greeks on {} contracts are calculated here (Black-76, forward {:.2} from put-call parity), priced from {basis}. theta is per calendar day, vega per volatility point, gamma per 1.00 of the underlying. implied_volatility is calculated the same way where Yahoo had none",
+                    mid + last, inputs.forward
+                )),
+            );
+        }
+    }
     Ok(response)
 }
 

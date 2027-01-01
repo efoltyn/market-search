@@ -40,7 +40,7 @@ async fn fetch_v7_quote(ticker: &str) -> V7Quote {
 /// quoteSummary price (`financialData.currentPrice`) can lag the live tape intraday;
 /// v8 `regularMarketPrice`/`regularMarketTime` does not. Returns the price, its
 /// epoch seconds, and the currency it is quoted in.
-async fn fetch_live_price(ticker: &str) -> Option<(f64, i64, Option<String>)> {
+pub(crate) async fn fetch_live_price(ticker: &str) -> Option<(f64, i64, Option<String>)> {
     let client = reqwest::Client::builder()
         .timeout(StdDuration::from_secs(10))
         .user_agent("Mozilla/5.0")
