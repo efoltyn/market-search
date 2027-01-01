@@ -72,6 +72,117 @@ async fn fetch_live_price(ticker: &str) -> Option<(f64, i64, Option<String>)> {
     }
 }
 
+const QUARTERLY_ITEMS: &[&str] = &[
+    "TotalRevenue",
+    "OperatingRevenue",
+    "CostOfRevenue",
+    "GrossProfit",
+    "OperatingIncome",
+    "NetIncome",
+    "EBITDA",
+    "EBIT",
+    "ReconciledDepreciation",
+    "TotalAssets",
+    "TotalLiabilitiesNetMinorityInterest",
+    "StockholdersEquity",
+    "CashAndCashEquivalents",
+    "TotalDebt",
+    "OperatingCashFlow",
+    "InvestingCashFlow",
+    "FinancingCashFlow",
+    "CapitalExpenditure",
+    "FreeCashFlow",
+];
+
+/// The last five or so fiscal quarters, newest first. This endpoint needs no
+/// session, so it answers when Yahoo is refusing those.
+async fn fetch_quarterly_statements(ticker: &str) -> Result<Vec<FinancialStatement>> {
+    let client = reqwest::Client::builder()
+        .timeout(StdDuration::from_secs(15))
+        .user_agent("Mozilla/5.0")
+        .build()
+        .map_err(|e| Error::Provider(format!("yahoo quarterly statements: {e}")))?;
+    let types: Vec<String> = QUARTERLY_ITEMS.iter().map(|i| format!("quarterly{i}")).collect();
+    let now = Utc::now().timestamp();
+    let query = [
+        ("type", types.join(",")),
+        ("period1", (now - 2 * 365 * 86_400).to_string()),
+        ("period2", now.to_string()),
+    ];
+    let mut last = String::new();
+    for (host, wait_ms) in [("query2", 0u64), ("query1", 700), ("query2", 2_000)] {
+        tokio::time::sleep(StdDuration::from_millis(wait_ms)).await;
+        let url = format!(
+            "https://{host}.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{}",
+            urlencoding::encode(ticker),
+        );
+        match client.get(&url).query(&query).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
+                Ok(body) => return Ok(quarterly_statements(&body)),
+                Err(e) => last = e.without_url().to_string(),
+            },
+            Ok(resp) => last = format!("http {}", resp.status().as_u16()),
+            Err(e) => last = e.without_url().to_string(),
+        }
+    }
+    Err(Error::Provider(format!("yahoo quarterly statements: {last}")))
+}
+
+/// Yahoo sends one list per line item; turn them into one row per quarter.
+fn quarterly_statements(body: &serde_json::Value) -> Vec<FinancialStatement> {
+    let mut quarters: std::collections::BTreeMap<String, std::collections::HashMap<&str, i64>> =
+        Default::default();
+    let lists = body["timeseries"]["result"].as_array();
+    for list in lists.into_iter().flatten() {
+        for item in QUARTERLY_ITEMS {
+            let points = list.get(format!("quarterly{item}")).and_then(|v| v.as_array());
+            for point in points.into_iter().flatten() {
+                // A company that reports twice a year has 6M periods here.
+                if point["periodType"].as_str() != Some("3M") {
+                    continue;
+                }
+                let (Some(date), Some(value)) =
+                    (point["asOfDate"].as_str(), point["reportedValue"]["raw"].as_f64())
+                else {
+                    continue;
+                };
+                quarters.entry(date.to_string()).or_default().insert(*item, value as i64);
+            }
+        }
+    }
+    quarters
+        .into_iter()
+        .rev()
+        .map(|(date, v)| {
+            let get = |k: &str| v.get(k).copied();
+            let sum = |a: &str, b: &str| Some(get(a)? + get(b)?);
+            FinancialStatement {
+                date,
+                period: "quarterly".to_string(),
+                // Yahoo often leaves these two out and sends their parts.
+                total_revenue: get("TotalRevenue")
+                    .or_else(|| sum("GrossProfit", "CostOfRevenue"))
+                    .or_else(|| get("OperatingRevenue")),
+                cost_of_revenue: get("CostOfRevenue"),
+                gross_profit: get("GrossProfit"),
+                operating_income: get("OperatingIncome"),
+                net_income: get("NetIncome"),
+                ebitda: get("EBITDA").or_else(|| sum("EBIT", "ReconciledDepreciation")),
+                total_assets: get("TotalAssets"),
+                total_liabilities: get("TotalLiabilitiesNetMinorityInterest"),
+                total_equity: get("StockholdersEquity"),
+                cash_and_equivalents: get("CashAndCashEquivalents"),
+                total_debt: get("TotalDebt"),
+                operating_cash_flow: get("OperatingCashFlow"),
+                investing_cash_flow: get("InvestingCashFlow"),
+                financing_cash_flow: get("FinancingCashFlow"),
+                capital_expenditure: get("CapitalExpenditure"),
+                free_cash_flow: get("FreeCashFlow"),
+            }
+        })
+        .collect()
+}
+
 pub async fn fetch_fundamentals(req: FundamentalsRequest) -> Result<FundamentalsResponse> {
     let ticker = req.ticker.trim().to_ascii_uppercase();
     if ticker.is_empty() {
@@ -84,7 +195,9 @@ pub async fn fetch_fundamentals(req: FundamentalsRequest) -> Result<Fundamentals
     let info_fut = crate::finance::yahoo_session::quote_summary(&ticker);
     let v7_fut = fetch_v7_quote(&ticker);
     let live_fut = fetch_live_price(&ticker);
-    let (info_res, v7, live_price) = tokio::join!(info_fut, v7_fut, live_fut);
+    let quarterly_fut = fetch_quarterly_statements(&ticker);
+    let (info_res, v7, live_price, quarterly) =
+        tokio::join!(info_fut, v7_fut, live_fut, quarterly_fut);
     let info = info_res?;
 
     let qs = info
@@ -335,12 +448,35 @@ pub async fn fetch_fundamentals(req: FundamentalsRequest) -> Result<Fundamentals
         None
     };
 
+    let statements = if is_etf {
+        vec![]
+    } else {
+        let mut all = vec![statement];
+        let missing = match quarterly {
+            Ok(rows) if rows.is_empty() => {
+                Some("Yahoo has no quarterly statements for this company; statements holds the trailing twelve months only".to_string())
+            }
+            Ok(rows) => {
+                all.extend(rows);
+                None
+            }
+            Err(e) => Some(format!("the quarterly statements could not be read ({e}); statements holds the trailing twelve months only")),
+        };
+        if let Some(msg) = missing {
+            note = Some(match note {
+                Some(n) => format!("{n} | {msg}"),
+                None => msg,
+            });
+        }
+        all
+    };
+
     Ok(FundamentalsResponse {
         ticker,
         company_name,
         currency,
         generated_at: Utc::now(),
-        statements: if is_etf { vec![] } else { vec![statement] },
+        statements,
         metrics,
         profile,
         note,
@@ -358,7 +494,33 @@ fn same_currency(quote: Option<&str>, reported: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::same_currency;
+    use super::{quarterly_statements, same_currency};
+
+    #[test]
+    fn line_items_become_one_row_per_quarter_newest_first() {
+        let point = |date: &str, kind: &str, raw: f64| {
+            serde_json::json!({"asOfDate": date, "periodType": kind, "reportedValue": {"raw": raw}})
+        };
+        let body = serde_json::json!({"timeseries": {"result": [
+            {"quarterlyTotalRevenue": [point("2026-04-30", "3M", 5.0e10), point("2026-07-31", "3M", 6.0e10), null]},
+            {"quarterlyTotalAssets": [point("2026-07-31", "3M", 2.0e11), point("2026-06-30", "6M", 1.0)]},
+            {"meta": {"type": ["quarterlyEBITDA"]}},
+            {"quarterlyEBIT": [point("2026-07-31", "3M", 7.0)]},
+            {"quarterlyReconciledDepreciation": [point("2026-07-31", "3M", 2.0)]},
+        ]}});
+        let rows = quarterly_statements(&body);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].date.as_str(), rows[0].period.as_str()), ("2026-07-31", "quarterly"));
+        assert_eq!((rows[0].total_revenue, rows[0].total_assets), (Some(60_000_000_000), Some(200_000_000_000)));
+        assert_eq!((rows[1].total_revenue, rows[1].total_assets), (Some(50_000_000_000), None));
+        assert_eq!((rows[0].ebitda, rows[1].ebitda), (Some(9), None));
+        let parts = serde_json::json!({"timeseries": {"result": [
+            {"quarterlyGrossProfit": [point("2026-07-31", "3M", 72.0)]},
+            {"quarterlyCostOfRevenue": [point("2026-07-31", "3M", 24.0)]},
+        ]}});
+        assert_eq!(quarterly_statements(&parts)[0].total_revenue, Some(96));
+        assert!(quarterly_statements(&serde_json::json!({})).is_empty());
+    }
 
     #[test]
     fn a_hong_kong_price_is_not_divided_by_dollar_statements() {

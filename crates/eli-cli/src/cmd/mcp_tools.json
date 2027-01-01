@@ -442,7 +442,7 @@
   {
     "name": "finance_fundamentals",
     "title": "Company Fundamentals",
-    "description": "Quarterly financial statements: income statement, balance sheet, cash flow. One bad ticker does not fail the rest: it comes back as its own row with an error. quote_currency is given when it differs from the statements, and ratios that would mix the two currencies are left out. Not for ETFs — use finance_timeseries instead.",
+    "description": "Financial statements: income statement, balance sheet and cash flow for the last five or so quarters, newest first, after one trailing-twelve-month row (period ttm), plus price, valuation ratios and margins. One bad ticker does not fail the rest: it comes back as its own row with an error. quote_currency is given when it differs from the statements, and ratios that would mix the two currencies are left out. Not for ETFs — use finance_timeseries instead.",
     "inputSchema": {
       "type": "object",
       "properties": {
