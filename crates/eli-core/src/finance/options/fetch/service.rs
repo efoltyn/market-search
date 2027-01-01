@@ -286,10 +286,37 @@ async fn maybe_overlay_ibkr_options(
     Ok(())
 }
 
+/// The option chain for `ticker`, for one expiration when `date` is given.
+/// The sign-in Yahoo wants is shared and cached (see yahoo_session).
+async fn fetch_yahoo_chain(ticker: &str, date: Option<i64>) -> Result<YahooOptionsResp> {
+    let url = format!("{YAHOO_OPTIONS_URL}/{}", urlencoding::encode(ticker));
+    let query: Vec<(&str, String)> = date.map(|ts| ("date", ts.to_string())).into_iter().collect();
+    let body = crate::finance::yahoo_session::get_json(
+        &url,
+        &query,
+        &format!("yahoo options for {ticker}"),
+    )
+    .await?;
+    serde_json::from_value(body)
+        .map_err(|e| Error::Provider(format!("yahoo options parse failed: {e}")))
+}
+
+/// Index options are listed under the index ("^SPX"), which people write as
+/// SPX, SPXW or ^GSPC.
+fn yahoo_options_ticker(ticker: &str) -> &str {
+    match ticker {
+        "SPX" | "SPXW" | "^SPXW" | "^GSPC" | "GSPC" => "^SPX",
+        "NDX" | "NDXP" => "^NDX",
+        "RUT" | "RUTW" => "^RUT",
+        "VIX" | "VIXW" => "^VIX",
+        "XSP" => "^XSP",
+        "DJX" => "^DJX",
+        other => other,
+    }
+}
+
 async fn load_options_for_ts(
-    client: &reqwest::Client,
     ticker: &str,
-    crumb: &str,
     first_expiration_ts: Option<i64>,
     first_chain_options: Option<&YahooOptions>,
     ts: i64,
@@ -300,29 +327,8 @@ async fn load_options_for_ts(
         }
     }
 
-    let url = format!(
-        "{}/{}?crumb={}&date={}",
-        YAHOO_OPTIONS_URL, ticker, crumb, ts
-    );
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| Error::Provider(format!("yahoo options expiry fetch failed: {e}")))?;
-
-    if !resp.status().is_success() {
-        return Err(Error::Provider(format!(
-            "yahoo options expiry fetch failed: http {}",
-            resp.status()
-        )));
-    }
-
-    let body: YahooOptionsResp = resp
-        .json()
-        .await
-        .map_err(|e| Error::Provider(format!("yahoo options expiry parse failed: {e}")))?;
-
-    Ok(body
+    Ok(fetch_yahoo_chain(ticker, Some(ts))
+        .await?
         .option_chain
         .result
         .into_iter()
@@ -341,19 +347,10 @@ pub async fn fetch_options(req: OptionsRequest) -> Result<OptionsResponse> {
         return Err(Error::InvalidInput("ticker is required".to_string()));
     }
 
-    // Build client with cookie store for Yahoo auth
-    let jar = std::sync::Arc::new(reqwest::cookie::Jar::default());
-    let client = reqwest::Client::builder()
-        .timeout(StdDuration::from_secs(30))
-        .cookie_provider(jar.clone())
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko)")
-        .tcp_nodelay(true)
-        .build()
-        .map_err(|e| Error::Provider(format!("http client init failed: {e}")))?;
-
-    if let Some(quote_type) = yahoo_lookup_quote_type(&client, &ticker).await {
+    let ticker = yahoo_options_ticker(&ticker).to_string();
+    if let Some(quote_type) = yahoo_lookup_quote_type(&crate::finance::shared_client::GENERAL, &ticker).await {
         let quote_type_norm = quote_type.trim().to_ascii_uppercase();
-        if matches!(quote_type_norm.as_str(), "INDEX" | "MUTUALFUND") {
+        if quote_type_norm == "MUTUALFUND" {
             let error = ToolErrorInfo {
                 error: "AssetTypeMismatch".to_string(),
                 message: format!(
@@ -388,48 +385,7 @@ pub async fn fetch_options(req: OptionsRequest) -> Result<OptionsResponse> {
         }
     }
 
-    // First hit fc.yahoo.com to initialize cookies (required for crumb auth)
-    let _ = client.get("https://fc.yahoo.com").send().await;
-
-    // Get crumb for Yahoo API auth
-    let crumb_resp = client
-        .get(YAHOO_CRUMB_URL)
-        .send()
-        .await
-        .map_err(|e| Error::Provider(format!("yahoo crumb fetch failed: {e}")))?;
-
-    if !crumb_resp.status().is_success() {
-        return Err(Error::Provider(format!(
-            "yahoo crumb fetch failed: http {}",
-            crumb_resp.status()
-        )));
-    }
-
-    let crumb = crumb_resp
-        .text()
-        .await
-        .map_err(|e| Error::Provider(format!("yahoo crumb read failed: {e}")))?;
-
-    // Fetch options data with crumb
-    let base_url = format!("{}/{}?crumb={}", YAHOO_OPTIONS_URL, ticker, crumb);
-    let resp = client
-        .get(&base_url)
-        .send()
-        .await
-        .map_err(|e| Error::Provider(format!("yahoo options fetch failed: {e}")))?;
-
-    if !resp.status().is_success() {
-        return Err(Error::Provider(format!(
-            "yahoo options fetch failed: http {} for {}",
-            resp.status(),
-            ticker
-        )));
-    }
-
-    let body: YahooOptionsResp = resp
-        .json()
-        .await
-        .map_err(|e| Error::Provider(format!("yahoo options parse failed: {e}")))?;
+    let body = fetch_yahoo_chain(&ticker, None).await?;
 
     let chain = body
         .option_chain
@@ -513,27 +469,12 @@ pub async fn fetch_options(req: OptionsRequest) -> Result<OptionsResponse> {
             Vec::with_capacity(expiration_timestamps.len());
         for batch in expiration_timestamps.chunks(PARALLEL_FETCH_BATCH) {
             let futs = batch.iter().map(|&exp_ts| {
-                let url = format!(
-                    "{}/{}?crumb={}&date={}",
-                    YAHOO_OPTIONS_URL, ticker, crumb, exp_ts
-                );
-                let client = client.clone();
+                let ticker = ticker.as_str();
                 async move {
-                    let opts = match client.get(&url).send().await {
-                        Ok(resp) if resp.status().is_success() => {
-                            match resp.json::<YahooOptionsResp>().await {
-                                Ok(body) => body
-                                    .option_chain
-                                    .result
-                                    .into_iter()
-                                    .next()
-                                    .and_then(|r| r.options)
-                                    .and_then(|o| o.into_iter().next()),
-                                Err(_) => None,
-                            }
-                        }
-                        _ => None,
-                    };
+                    let opts = load_options_for_ts(ticker, None, None, exp_ts)
+                        .await
+                        .ok()
+                        .flatten();
                     (exp_ts, opts)
                 }
             });
@@ -950,9 +891,7 @@ pub async fn fetch_options(req: OptionsRequest) -> Result<OptionsResponse> {
 
     for (idx, ts) in candidate_timestamps.iter().enumerate() {
         let Some(opts) = load_options_for_ts(
-            &client,
             &ticker,
-            &crumb,
             first_expiration_ts,
             first_chain_options.as_ref(),
             *ts,

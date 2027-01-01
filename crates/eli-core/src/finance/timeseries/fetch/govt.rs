@@ -252,6 +252,7 @@ pub(crate) async fn fetch_govt_series(
             candles: all_candles,
             source: Some("cnbc".to_string()),
             upstream_id: Some(symbol),
+            meta: None,
         });
     }
 

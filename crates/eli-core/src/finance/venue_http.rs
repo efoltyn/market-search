@@ -10,9 +10,10 @@
 //! - A 429, or a 503 that carries Retry-After, pushes the host's next slot
 //!   out for every process and is retried here a couple of times. Kalshi
 //!   sends no Retry-After, so the wait doubles per refusal, with jitter.
-//! - Three refusals in a row pause the host. While it is paused, requests
-//!   fail at once with a message that says when to come back, instead of
-//!   queueing more traffic at a venue that is already saying no.
+//! - Three refusals in a row pause the host for a minute. A command waits out
+//!   one such pause; past that, requests fail at once with a message that
+//!   says when to come back, instead of queueing more traffic at a venue that
+//!   is already saying no.
 //! - `MARKET_SEARCH_HTTP_TRACE=<file>` appends one JSON line per request
 //!   (host, path, status, wait, time to headers, body time, decoded bytes).
 //!
@@ -46,7 +47,19 @@ const MIN_SPACING_MS: u64 = 50;
 const DEFAULT_PAUSE_SECS: u64 = 60;
 const REFUSALS_BEFORE_PAUSE: u32 = 3;
 /// A wait longer than this is reported to the caller instead of slept through.
-const FAIL_FAST_MS: u64 = 20_000;
+/// One pause of the usual length is waited out; after that, this process does
+/// not sit through a second one (see `fail_fast_ms`).
+const FAIL_FAST_MS: u64 = 60_000;
+const FAIL_FAST_AFTER_LONG_WAIT_MS: u64 = 20_000;
+static LONG_WAIT_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn fail_fast_ms() -> u64 {
+    if LONG_WAIT_DONE.load(std::sync::atomic::Ordering::Relaxed) {
+        FAIL_FAST_AFTER_LONG_WAIT_MS
+    } else {
+        FAIL_FAST_MS
+    }
+}
 const MAX_GATE_RETRIES: u32 = 2;
 const MAX_COOLDOWN_MS: u64 = 600_000;
 /// A slot further out than this is a leftover from a dead process or a clock
@@ -271,7 +284,7 @@ enum Slot {
 
 fn reserve_slot(rule: HostRule) -> Slot {
     with_state(rule, |state, now| {
-        if state.cool_until_ms > now.saturating_add(FAIL_FAST_MS) {
+        if state.cool_until_ms > now.saturating_add(fail_fast_ms()) {
             return Slot::Paused {
                 wait_ms: state.cool_until_ms - now,
             };
@@ -307,7 +320,7 @@ fn note_refusal(rule: HostRule, retry_after_ms: Option<u64>, counts: bool) -> bo
         }
         let delay_ms = delay_ms.min(MAX_COOLDOWN_MS);
         state.cool_until_ms = state.cool_until_ms.max(now.saturating_add(delay_ms));
-        delay_ms > FAIL_FAST_MS
+        delay_ms > fail_fast_ms()
     })
 }
 
@@ -467,6 +480,9 @@ impl VenueSend for reqwest::RequestBuilder {
                     Slot::Go { wait_ms: wait, refusals } => {
                         if wait > 0 {
                             tokio::time::sleep(Duration::from_millis(wait)).await;
+                            if wait > FAIL_FAST_AFTER_LONG_WAIT_MS {
+                                LONG_WAIT_DONE.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                         wait_ms = wait;
                         refusals_seen = refusals;

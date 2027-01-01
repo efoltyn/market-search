@@ -75,6 +75,20 @@ pub async fn fetch_schedule(req: ScheduleRequest) -> Result<ScheduleResponse> {
     });
     macro_events.retain(|e| !e.title.trim().is_empty());
 
+    // A name that was asked for and has no row gets its nearest date, so an
+    // empty answer is never a dead end. Skipped when no source answered.
+    if matches!(req.kind, ScheduleKind::Earnings | ScheduleKind::All)
+        && !warnings.iter().any(|w| w.starts_with("EARNINGS UNAVAILABLE"))
+    {
+        let absent: Vec<&String> = tickers
+            .iter()
+            .filter(|t| !earnings.iter().any(|e| e.symbol.eq_ignore_ascii_case(t)))
+            .take(10)
+            .collect();
+        let notes = futures::future::join_all(absent.iter().map(|t| next_earnings_note(t))).await;
+        warnings.extend(notes.into_iter().flatten());
+    }
+
     // Market cap filter
     if let Some(min_cap) = req.min_market_cap {
         earnings.retain(|e| {

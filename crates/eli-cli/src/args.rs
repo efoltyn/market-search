@@ -2286,6 +2286,11 @@ struct FinanceTimeseriesArgs {
     #[arg(long, default_value = "json")]
     format: String,
 
+    /// Return each series' candles as columns (arrays t, c, and o/h/l/v when they
+    /// carry information): several times smaller for bulk pulls.
+    #[arg(long)]
+    pub compact: bool,
+
     /// Write full JSON output to a file instead of stdout.
     #[arg(long)]
     out: Option<PathBuf>,

@@ -11,6 +11,7 @@ fn generate_mock_series(
             candles: generate_mock_candles(ticker, start, end, step),
             source: Some("mock".to_string()),
             upstream_id: Some(ticker.clone()),
+            meta: None,
         })
         .collect()
 }

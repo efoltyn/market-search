@@ -17,7 +17,8 @@
 **/lcov.info
 
 # Cargo registry caches that sometimes leak in
-.cargo/
+.cargo/*
+!.cargo/config.toml
 
 # Local scratch
 /tmp/

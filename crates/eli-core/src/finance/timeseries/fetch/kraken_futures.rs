@@ -591,6 +591,7 @@ pub(crate) async fn fetch_kraken_futures_series(
                     candles: series.candles,
                     source: Some("kraken_futures".to_string()),
                     upstream_id: Some(target.upstream_id()),
+                    meta: None,
                 });
             }
             Err(e) => {

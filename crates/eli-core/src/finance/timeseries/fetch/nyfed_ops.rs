@@ -344,6 +344,7 @@ pub(crate) async fn fetch_nyfed_series(
             candles,
             source: Some("nyfed".to_string()),
             upstream_id: Some(path),
+            meta: None,
         });
     }
 

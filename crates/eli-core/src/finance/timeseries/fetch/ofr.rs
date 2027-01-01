@@ -250,6 +250,7 @@ pub(crate) async fn fetch_ofr_series(
             candles,
             source: Some("ofr".to_string()),
             upstream_id: Some(upstream),
+            meta: None,
         });
     }
 

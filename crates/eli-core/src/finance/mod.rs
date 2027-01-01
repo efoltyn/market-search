@@ -90,7 +90,7 @@ pub use timeseries::is_kraken_futures_ticker;
 pub use timeseries::is_deribit_ticker;
 pub use timeseries::is_secnav_ticker;
 pub use timeseries::is_pyth_ticker;
-pub use timeseries::resample_candles;
+pub use timeseries::{currency_pair_symbol, resample_candles};
 
 mod options;
 pub use options::fetch_options;
@@ -100,6 +100,8 @@ pub use schedule::fetch_schedule;
 
 mod rate_path;
 pub use rate_path::fetch_rate_path;
+
+mod yahoo_session;
 
 mod fundamentals;
 pub use fundamentals::fetch_fundamentals;
@@ -173,6 +175,26 @@ pub mod policy;
 pub mod venue_http;
 pub use venue_http::VenueSend;
 
+/// Calendar date and minute of the day in New York. US rule since 2007:
+/// daylight time runs from 2:00 on the second Sunday of March to 2:00 on the
+/// first Sunday of November.
+pub(crate) fn new_york_date_and_minutes(at: DateTime<Utc>) -> (NaiveDate, u32) {
+    use chrono::{Datelike as _, Timelike as _};
+    let nth_sunday = |month: u32, n: u8| {
+        NaiveDate::from_weekday_of_month_opt(at.year(), month, chrono::Weekday::Sun, n)
+    };
+    let daylight = match (nth_sunday(3, 2), nth_sunday(11, 1)) {
+        (Some(on), Some(off)) => {
+            let on = on.and_hms_opt(7, 0, 0);
+            let off = off.and_hms_opt(6, 0, 0);
+            on.is_some_and(|t| at.naive_utc() >= t) && off.is_some_and(|t| at.naive_utc() < t)
+        }
+        _ => false,
+    };
+    let local = at.naive_utc() - chrono::Duration::hours(if daylight { 4 } else { 5 });
+    (local.date(), local.hour() * 60 + local.minute())
+}
+
 pub fn default_cache_dir() -> PathBuf {
     std::env::temp_dir().join("eli-finance-cache")
 }
@@ -215,7 +237,6 @@ pub fn normalize_tickers(tickers: &[String]) -> Vec<String> {
 }
 
 const YAHOO_OPTIONS_URL: &str = "https://query2.finance.yahoo.com/v7/finance/options";
-const YAHOO_CRUMB_URL: &str = "https://query2.finance.yahoo.com/v1/test/getcrumb";
 
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     let start_tag = format!("<{}>", tag);

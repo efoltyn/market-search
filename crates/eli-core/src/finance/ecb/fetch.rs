@@ -202,11 +202,29 @@ pub async fn fetch_ecb(req: EcbRequest) -> Result<EcbResponse> {
             url.push_str(&format!("&endPeriod={}", end));
         }
 
-        let resp = client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| Error::Provider(format!("ecb fetch failed for {label}: {e}")))?;
+        // One dropped connection should not lose the series.
+        let mut attempt = 0u64;
+        let resp = loop {
+            match client.get(&url).send().await {
+                Ok(resp) if resp.status().is_server_error() && attempt < 2 => {}
+                Ok(resp) => break resp,
+                Err(_) if attempt < 2 => {}
+                Err(e) => {
+                    let kind = if e.is_timeout() {
+                        "timed out"
+                    } else if e.is_connect() {
+                        "this machine could not connect to data-api.ecb.europa.eu"
+                    } else {
+                        "request failed"
+                    };
+                    return Err(Error::Provider(format!(
+                        "ecb fetch failed for {label} after 3 attempts ({kind}): {e}"
+                    )));
+                }
+            }
+            attempt += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(500 * attempt)).await;
+        };
 
         if !resp.status().is_success() {
             let status = resp.status();

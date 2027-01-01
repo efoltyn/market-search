@@ -331,6 +331,9 @@ async fn fetch_polymarket_series_with_notices(
     end: chrono::DateTime<chrono::Utc>,
     granularity: eli_core::finance::Span,
 ) -> Result<(eli_core::finance::TickerSeries, Vec<eli_core::finance::TimeseriesError>)> {
+    if matches!(req.side, PredictionMarketSide::Bid | PredictionMarketSide::Ask) {
+        anyhow::bail!("Polymarket publishes no bid/ask history; :BID and :ASK work on Kalshi markets only");
+    }
     if req.market.starts_with("EVENT:") {
         // Expansion failed upstream (bad id/slug); say why.
         let client = poly_history_client()?;
@@ -435,6 +438,7 @@ async fn fetch_polymarket_series_with_notices(
             candles,
             source: Some("polymarket".to_string()),
             upstream_id: Some(market_id.to_string()),
+            meta: None,
         },
         notices,
     ))
@@ -521,8 +525,8 @@ fn pick_polymarket_outcome_index(
     }
 
     let target = match side {
-        PredictionMarketSide::Yes => "yes",
         PredictionMarketSide::No => "no",
+        _ => "yes",
     };
 
     if let Some(idx) = outcomes
@@ -533,8 +537,8 @@ fn pick_polymarket_outcome_index(
     }
 
     match side {
-        PredictionMarketSide::Yes => 0,
         PredictionMarketSide::No => 1.min(token_count - 1),
+        _ => 0,
     }
 }
 

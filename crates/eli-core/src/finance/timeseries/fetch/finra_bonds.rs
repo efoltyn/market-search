@@ -497,6 +497,7 @@ pub(crate) async fn fetch_finra_bond_series(
                 candles,
                 source: Some("finra_trace".to_string()),
                 upstream_id: Some(format!("{id}:{suffix}")),
+                meta: None,
             });
         }
     }

@@ -246,7 +246,53 @@ struct KalshiSearchCandidate {
     category: Option<String>,
 }
 
-fn kalshi_frequency_penalty(frequency: Option<&str>) -> i64 {
+/// Does the query ask for markets that last minutes or an hour?
+fn kalshi_wants_short_markets(query_phrase: &str) -> bool {
+    let phrase = query_phrase.to_ascii_lowercase();
+    phrase.contains("up or down")
+        || phrase.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+            let unit = w.trim_start_matches(|c: char| c.is_ascii_digit());
+            matches!(unit, "minute" | "minutes" | "min" | "mins" | "hourly" | "intraday")
+                || (unit == "m" && w.len() > 1)
+        })
+}
+
+/// Kalshi names these series "BTC 15 min", and its index finds nothing for
+/// "bitcoin 5 minute": the same request in Kalshi's own words. 15 minutes is
+/// the shortest market it lists.
+fn kalshi_short_market_query(query: &str) -> Option<String> {
+    let query = query.to_ascii_lowercase();
+    let mut asset = Vec::new();
+    let mut minutes = false;
+    for word in query.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let unit = word.trim_start_matches(|c: char| c.is_ascii_digit());
+        if matches!(unit, "minute" | "minutes" | "min" | "mins") || (unit == "m" && word.len() > 1) {
+            minutes = true;
+            continue;
+        }
+        if unit.is_empty() || live_is_stopword(word) {
+            continue;
+        }
+        asset.push(match word {
+            "bitcoin" => "BTC",
+            "ethereum" | "ether" => "ETH",
+            "solana" => "SOL",
+            "dogecoin" => "DOGE",
+            "ripple" => "XRP",
+            other => other,
+        });
+    }
+    (minutes && !asset.is_empty()).then(|| format!("{} 15 min", asset.join(" ")))
+}
+
+fn kalshi_frequency_penalty(frequency: Option<&str>, query_phrase: &str) -> i64 {
+    if kalshi_wants_short_markets(query_phrase) {
+        return match frequency.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "fifteen_min" => 60,
+            "hourly" => 30,
+            _ => 0,
+        };
+    }
     // 15-minute and hourly ladders match every price query ("oil", "bitcoin")
     // and expire before anyone can research them; keep them findable but
     // below the daily-and-longer markets.
@@ -273,7 +319,7 @@ fn kalshi_candidate_score(
     } else {
         0
     };
-    rank_bonus + text_score + depth + kalshi_frequency_penalty(candidate.frequency.as_deref())
+    rank_bonus + text_score + depth + kalshi_frequency_penalty(candidate.frequency.as_deref(), query_phrase)
 }
 
 /// A query that is itself a Kalshi id (market, event or series ticker):
@@ -498,6 +544,16 @@ async fn kalshi_live_search(
         let resp: KalshiV1SearchResp =
             live_fetch_json(client, KALSHI_V1_SEARCH_URL, &q, "kalshi search").await?;
         candidates = kalshi_v1_candidates(resp, opts.include_mentions);
+        if let Some(short) = kalshi_short_market_query(query) {
+            q[0].1 = short;
+            let resp: KalshiV1SearchResp =
+                live_fetch_json(client, KALSHI_V1_SEARCH_URL, &q, "kalshi search").await?;
+            for c in kalshi_v1_candidates(resp, opts.include_mentions) {
+                if !candidates.iter().any(|x| x.event_ticker == c.event_ticker) {
+                    candidates.push(c);
+                }
+            }
+        }
     }
     candidates.retain(|c| {
         c.category
@@ -571,6 +627,7 @@ async fn kalshi_live_search(
     }
 
     // 4. Rows: one grouped event row per event, one market row per leg.
+    let mut fees_of: Option<(String, Option<KalshiFees>)> = None;
     let now = chrono::Utc::now();
     let close_cutoff = opts.closing_within.map(|d| now + d);
     for candidate in &candidates {
@@ -581,6 +638,20 @@ async fn kalshi_live_search(
             200 - candidate.rank as i64
         } else {
             kalshi_candidate_score(candidate, query_phrase, query_terms)
+        };
+        // Looked up by ticker: one more request tells what a trade costs.
+        let series = event
+            .series_ticker
+            .clone()
+            .unwrap_or_else(|| event.event_ticker.split('-').next().unwrap_or_default().to_string());
+        let fees = match (exact_ticker_hit, &fees_of) {
+            (false, _) => None,
+            (true, Some((name, fees))) if *name == series => fees.clone(),
+            (true, _) => {
+                let fees = kalshi_series_fees(client, &series).await;
+                fees_of = Some((series, fees.clone()));
+                fees
+            }
         };
         let (event_row, mut market_rows) = kalshi_event_rows(
             event,
@@ -596,6 +667,12 @@ async fn kalshi_live_search(
         );
         if market_rows.is_empty() {
             continue;
+        }
+        if let Some(fees) = fees {
+            for row in &mut market_rows {
+                let price = row["probability_yes"].as_f64();
+                row["fees"] = fees.json_at(price.filter(|p| *p > 0.0 && *p < 1.0));
+            }
         }
         out.events.push(event_row);
         out.markets.append(&mut market_rows);
@@ -678,7 +755,7 @@ fn kalshi_event_rows(
             market.close_time.as_deref(),
             market.status.as_deref(),
             probability_yes,
-            event_score + kalshi_frequency_penalty(candidate.frequency.as_deref()),
+            event_score + kalshi_frequency_penalty(candidate.frequency.as_deref(), query_phrase),
             profile_applied,
             &opts.policy,
         );

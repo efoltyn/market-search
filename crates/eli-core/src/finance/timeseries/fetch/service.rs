@@ -289,7 +289,13 @@ fn cache_key(
         // Pyth is on v=4 for the same reason: an old entry holds real Pyth
         // data under the source "pyth"; PYTH: is now the Kraken Futures index
         // and always says so in a notice, which a replayed entry would lack.
-        v: if matches!(req.provider, ProviderKind::Binance | ProviderKind::Pyth) { 4 } else { 3 },
+        // v=5: Yahoo entries could lack the last daily bar and the contract-roll
+        // notice, and Binance ones held a bar past the requested end.
+        v: match req.provider {
+            ProviderKind::Yahoo | ProviderKind::Binance => 5,
+            ProviderKind::Pyth => 4,
+            _ => 3,
+        },
         provider: &req.provider,
         tickers: tickers_sorted,
         range: req.range.to_string_compact(),

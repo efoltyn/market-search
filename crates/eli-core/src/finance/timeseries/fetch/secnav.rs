@@ -399,6 +399,7 @@ pub(crate) async fn fetch_secnav_series_with_ua(
             candles,
             source: Some("sec_xbrl".to_string()),
             upstream_id: Some(format!("CIK{cik:010}:us-gaap:NetAssetValuePerShare")),
+            meta: None,
         });
     }
 

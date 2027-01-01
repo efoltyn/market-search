@@ -33,18 +33,32 @@ async fn cmd_finance_fundamentals(args: FinanceFundamentalsArgs) -> Result<()> {
         );
     }
 
-    let futs = tickers.iter().map(|ticker| {
-        let req = eli_core::finance::FundamentalsRequest {
-            ticker: ticker.clone(),
-        };
-        eli_core::finance::fetch_fundamentals(req)
-    });
+    use futures::StreamExt as _;
+    let results: Vec<_> = futures::stream::iter(tickers.iter().cloned().map(|ticker| {
+        eli_core::finance::fetch_fundamentals(eli_core::finance::FundamentalsRequest { ticker })
+    }))
+    .buffered(4)
+    .collect()
+    .await;
 
-    let results = futures::future::join_all(futs).await;
-    let resps: Vec<_> = results
-        .into_iter()
-        .map(|r| r.map_err(|e| anyhow::anyhow!(e)))
-        .collect::<Result<Vec<_>>>()?;
+    // One company that fails does not throw away the others: its row says so.
+    if results.iter().all(|r| r.is_err()) {
+        if let Some(Err(e)) = results.into_iter().next() {
+            return Err(anyhow::anyhow!(e)).context("fetch fundamentals");
+        }
+        anyhow::bail!("no fundamentals returned");
+    }
+    let mut resps: Vec<serde_json::Value> = Vec::with_capacity(tickers.len());
+    for (ticker, result) in tickers.iter().zip(results) {
+        resps.push(match result {
+            Ok(r) => serde_json::to_value(r)?,
+            Err(e) => serde_json::json!({
+                "ticker": ticker,
+                "status": "error",
+                "error": e.to_string(),
+            }),
+        });
+    }
 
     // Always emit an array — single-ticker callers see a 1-element array,
     // multi-ticker callers see N-element. Downstream `jq` consumers can

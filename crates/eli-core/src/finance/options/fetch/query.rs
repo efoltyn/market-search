@@ -5,7 +5,12 @@ async fn yahoo_lookup_quote_type(client: &reqwest::Client, ticker: &str) -> Opti
         .append_pair("quotesCount", "8")
         .append_pair("newsCount", "0");
 
-    let resp = client.get(url).send().await.ok()?;
+    let resp = client
+        .get(url)
+        .header("User-Agent", "Mozilla/5.0")
+        .send()
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }

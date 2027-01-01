@@ -96,6 +96,20 @@ impl BoePreset {
     }
 }
 
+/// The BoE form takes DD/Mon/YYYY and answers anything else with a web page, so
+/// the YYYY-MM-DD every other tool takes is converted here.
+fn boe_request_date(raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    if raw.eq_ignore_ascii_case("now") {
+        return Ok("now".to_string());
+    }
+    ["%Y-%m-%d", "%d/%b/%Y"]
+        .iter()
+        .find_map(|f| NaiveDate::parse_from_str(raw, f).ok())
+        .map(|d| d.format("%d/%b/%Y").to_string())
+        .ok_or_else(|| Error::InvalidInput(format!("boe date '{raw}' is not YYYY-MM-DD")))
+}
+
 pub async fn fetch_boe(req: BoeRequest) -> Result<BoeResponse> {
     let client = &*crate::finance::shared_client::GENERAL;
     let mut warnings = Vec::new();
@@ -124,8 +138,8 @@ pub async fn fetch_boe(req: BoeRequest) -> Result<BoeResponse> {
         .join(",");
 
     // BOE date format: DD/Mon/YYYY
-    let start = req.start.as_deref().unwrap_or("01/Jan/2025");
-    let end = req.end.as_deref().unwrap_or("now");
+    let start = boe_request_date(req.start.as_deref().unwrap_or("2025-01-01"))?;
+    let end = boe_request_date(req.end.as_deref().unwrap_or("now"))?;
 
     let url = format!(
         "{}?csv.x=yes&Datefrom={}&Dateto={}&SeriesCodes={}&CSVF=TN&UsingCodes=Y&VPD=Y&VFD=N",
@@ -161,8 +175,7 @@ pub async fn fetch_boe(req: BoeRequest) -> Result<BoeResponse> {
     let cols: Vec<&str> = header.split(',').collect();
     if cols.is_empty() || !cols[0].trim().eq_ignore_ascii_case("DATE") {
         return Err(Error::Provider(format!(
-            "boe unexpected CSV header: {}",
-            header.chars().take(100).collect::<String>()
+            "the Bank of England returned a web page instead of data for {codes_str}, {start} to {end}: a series code is unknown or the range holds no data"
         )));
     }
 

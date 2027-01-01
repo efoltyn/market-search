@@ -424,6 +424,7 @@ pub(crate) async fn fetch_deribit_series(
             candles,
             source: Some("deribit".to_string()),
             upstream_id: Some(upstream),
+            meta: None,
         });
     }
 

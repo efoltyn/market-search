@@ -75,7 +75,22 @@ async fn fetch_official_major_macro(
     let years: BTreeSet<i32> = (start_date.year()..=end_date.year()).collect();
 
     for year in years {
-        match fetch_principal_indicators_layout_text(year).await {
+        // pdftotext is missing from most containers. The dates are published a
+        // year ahead, so a copy travels with the program for when the PDF
+        // cannot be read.
+        let text = match fetch_principal_indicators_layout_text(year).await {
+            Err(err) => match built_in_major_schedule(year) {
+                Some(copy) => {
+                    warnings.push(format!(
+                        "{year} CPI, jobs, PPI, PCE, GDP, retail sales and housing dates come from the official schedule built into this version, because the live copy could not be read ({err}). A date changed since then would not show"
+                    ));
+                    Ok(copy.to_string())
+                }
+                None => Err(err),
+            },
+            ok => ok,
+        };
+        match text {
             Ok(text) => {
                 let (mut parsed, mut parse_warnings) =
                     build_official_major_events_from_text(year, &text, start_date, end_date);
@@ -83,7 +98,7 @@ async fn fetch_official_major_macro(
                 warnings.append(&mut parse_warnings);
             }
             Err(err) => warnings.push(format!(
-                "official major schedule {year}: {err}"
+                "INCOMPLETE macro calendar: the {year} dates for CPI, jobs, PPI, PCE, GDP, retail sales and housing could not be read, so a missing release here does not mean none is due ({err}). Installing poppler (pdftotext) fixes it"
             )),
         }
     }
@@ -109,6 +124,23 @@ async fn fetch_official_major_macro(
     }
 
     Ok((events, macro_days, warnings))
+}
+
+/// The seven rows `OFFICIAL_MAJOR_RELEASES` needs, copied from the schedule at
+/// `principal_indicators_pdf_url`, January to December.
+fn built_in_major_schedule(year: i32) -> Option<&'static str> {
+    match year {
+        2027 => Some(
+            "The Employment Situation 8 5 5 2 7 4 2 6 3 8 5 3\n\
+             Producer Price Indexes 14 12 12 14 13 11 15 10 10 15 12 15\n\
+             Consumer Price Index 13 11 10 13 12 10 14 11 14 14 10 10\n\
+             Personal Income and Outlays 28 25 31 29 27 25 29 25 30 28 24 22\n\
+             Gross Domestic Product 28 25 31 29 27 25 29 25 30 28 24 22\n\
+             Advance Monthly Sales for Retail and Food Services 15 17 16 16 14 16 16 16 16 15 16 15\n\
+             New Residential Construction 20 18 17 20 18 17 20 17 21 19 17 16\n",
+        ),
+        _ => None,
+    }
 }
 
 async fn fetch_principal_indicators_layout_text(year: i32) -> Result<String> {
@@ -329,6 +361,23 @@ DEPT                   AGENCY/INDICATORS                                        
         assert_eq!(retail[0], Some(15));
         assert_eq!(retail[5], Some(17));
         assert_eq!(retail[11], Some(16));
+    }
+
+    #[test]
+    fn the_built_in_schedule_reads_like_the_pdf() {
+        let day = |m, d| chrono::NaiveDate::from_ymd_opt(2027, m, d).unwrap();
+        let text = built_in_major_schedule(2027).unwrap();
+        let (events, warnings) =
+            build_official_major_events_from_text(2027, text, day(1, 1), day(12, 31));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(events.len(), 7 * 12);
+        assert!(events.iter().any(|e| e.title == "Consumer Price Index" && e.date == "2027-01-13"));
+        assert!(events.iter().any(|e| e.title == "The Employment Situation" && e.date == "2027-12-03"));
+        // Every date is a weekday, which a shifted column would break.
+        for e in &events {
+            let d = chrono::NaiveDate::parse_from_str(&e.date, "%Y-%m-%d").unwrap();
+            assert!(d.weekday().num_days_from_monday() < 5, "{} {}", e.title, e.date);
+        }
     }
 
     #[test]

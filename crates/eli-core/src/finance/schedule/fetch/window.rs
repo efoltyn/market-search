@@ -41,19 +41,7 @@ async fn fetch_schedule_window(
 ) -> Result<ScheduleResponse> {
     let mut warnings = Vec::new();
 
-    // Collect all dates in the window.
-    let mut dates = Vec::new();
-    {
-        let mut d = start_date;
-        while d <= end_date {
-            dates.push(d);
-            d = d
-                .succ_opt()
-                .ok_or_else(|| Error::Provider("date iteration overflow".to_string()))?;
-        }
-    }
-
-    // Fetch earnings and macro in parallel across all dates (not sequential per-day).
+    // Fetch earnings and macro in parallel.
     let do_earnings = matches!(kind, ScheduleKind::Earnings | ScheduleKind::All);
     let do_macro = matches!(kind, ScheduleKind::Macro | ScheduleKind::All);
 
@@ -61,39 +49,7 @@ async fn fetch_schedule_window(
         if !do_earnings {
             return (Vec::new(), Vec::new());
         }
-        let futs: Vec<_> = dates
-            .iter()
-            .map(|&d| {
-                let client = client.clone();
-                async move {
-                    match timeout(
-                        TokioDuration::from_secs(SCHEDULE_PER_DAY_TIMEOUT_SECS),
-                        fetch_nasdaq_earnings_for_date(&client, d),
-                    )
-                    .await
-                    {
-                        Ok(Ok(rows)) => (Some(rows), None),
-                        Ok(Err(e)) => (None, Some(format!("nasdaq earnings {d}: {e}"))),
-                        Err(_) => (None, Some(format!("nasdaq earnings {d}: timed out"))),
-                    }
-                }
-            })
-            .collect();
-        let results = futures::future::join_all(futs).await;
-        let mut earn = Vec::new();
-        let mut warn = Vec::new();
-        for (rows, w) in results {
-            if let Some(mut r) = rows {
-                if !tickers.is_empty() {
-                    r.retain(|row| tickers.contains(&row.symbol));
-                }
-                earn.extend(r);
-            }
-            if let Some(w) = w {
-                warn.push(w);
-            }
-        }
-        (earn, warn)
+        fetch_earnings_window(client, start_date, end_date, tickers).await
     };
 
     let macro_fut = async {

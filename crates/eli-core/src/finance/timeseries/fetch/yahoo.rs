@@ -5,13 +5,10 @@ pub(crate) async fn fetch_yahoo_snapshots(
 ) -> Result<(Vec<TickerSnapshot>, Vec<SnapshotError>)> {
     // Fast path: 1-2 tickers — sequential avoids per-task connector overhead
     if tickers.len() <= 2 {
-        let mut connector = yahoo_finance_api::YahooConnector::new()
-            .map_err(|e| Error::Provider(format!("yahoo init failed: {e}")))?;
         let mut out = Vec::with_capacity(tickers.len());
         let mut errors = Vec::new();
         for ticker in tickers {
-            match fetch_single_yahoo_snapshot(&mut connector, ticker, collected_at, freshness_policy)
-                .await
+            match fetch_single_yahoo_snapshot(ticker, collected_at, freshness_policy).await
             {
                 Ok(snapshot) => out.push(snapshot),
                 Err(error) => errors.push(SnapshotError {
@@ -31,22 +28,8 @@ pub(crate) async fn fetch_yahoo_snapshots(
         let freshness_policy = freshness_policy;
         let ticker = ticker.clone();
         async move {
-            match yahoo_finance_api::YahooConnector::new()
-                .map_err(|e| Error::Provider(format!("yahoo init failed: {e}")))
-            {
-                Ok(mut connector) => (
-                    idx,
-                    ticker.clone(),
-                    fetch_single_yahoo_snapshot(
-                        &mut connector,
-                        &ticker,
-                        collected_at,
-                        freshness_policy,
-                    )
-                    .await,
-                ),
-                Err(error) => (idx, ticker, Err(error)),
-            }
+            let result = fetch_single_yahoo_snapshot(&ticker, collected_at, freshness_policy).await;
+            (idx, ticker, result)
         }
     }))
         .buffer_unordered(8)
@@ -70,16 +53,13 @@ pub(crate) async fn fetch_yahoo_snapshots(
 }
 
 async fn fetch_single_yahoo_snapshot(
-    connector: &mut yahoo_finance_api::YahooConnector,
     ticker: &str,
     collected_at: DateTime<Utc>,
     freshness_policy: &crate::finance::policy::FreshnessPolicy,
 ) -> Result<TickerSnapshot> {
         let request_ticker = normalize_yahoo_request_ticker(ticker);
         let request_ticker = request_ticker.as_str();
-        let info = connector.get_ticker_info(request_ticker).await.map_err(|e| {
-            Error::Provider(format!("yahoo quote summary failed for '{ticker}': {e}"))
-        })?;
+        let info = crate::finance::yahoo_session::quote_summary(request_ticker).await?;
 
         let qs = info.quote_summary.ok_or_else(|| {
             Error::Provider(format!("yahoo quote summary missing for '{ticker}'"))
@@ -329,7 +309,125 @@ fn normalize_yahoo_request_ticker(ticker: &str) -> String {
     if t.contains('/') && t.to_ascii_uppercase().ends_with("=X") {
         return t.replace('/', "");
     }
-    t.to_string()
+    currency_pair_symbol(t).unwrap_or_else(|| t.to_string())
+}
+
+/// Yahoo's symbol for a currency pair written as USDVND, USD/VND or USD-VND.
+pub fn currency_pair_symbol(raw: &str) -> Option<String> {
+    let t: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '/' | '-'))
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if t.len() != 6 || !t.is_ascii() {
+        return None;
+    }
+    let (base, quote) = t.split_at(3);
+    (base != quote && is_currency_code(base) && is_currency_code(quote)).then(|| format!("{t}=X"))
+}
+
+/// Currencies people ask for by code. Crypto and metals are left out: those
+/// have their own symbols.
+pub(crate) fn is_currency_code(code: &str) -> bool {
+    const CODES: &[&str] = &[
+        "AED", "ARS", "AUD", "BDT", "BGN", "BHD", "BRL", "CAD", "CHF", "CLP", "CNH", "CNY", "COP",
+        "CZK", "DKK", "EGP", "EUR", "GBP", "GHS", "HKD", "HUF", "IDR", "ILS", "INR", "ISK", "JOD",
+        "JPY", "KES", "KRW", "KWD", "KZT", "LKR", "MAD", "MXN", "MYR", "NGN", "NOK", "NZD", "OMR",
+        "PEN", "PHP", "PKR", "PLN", "QAR", "RON", "RSD", "RUB", "SAR", "SEK", "SGD", "THB", "TND",
+        "TRY", "TWD", "TZS", "UAH", "UGX", "USD", "UYU", "VND", "ZAR", "ZMW",
+    ];
+    CODES.contains(&code)
+}
+
+/// True for a ticker that trades in the New York session: no exchange suffix,
+/// and not a future, currency, coin or foreign index.
+fn trades_new_york_hours(ticker: &str) -> bool {
+    const US_INDICES: &[&str] = &[
+        "^GSPC", "^SPX", "^DJI", "^IXIC", "^NDX", "^RUT", "^VIX", "^NYA", "^OEX", "^SP400",
+        "^SP600", "^SOX", "^TNX", "^TYX", "^FVX", "^IRX",
+    ];
+    if ticker.starts_with('^') {
+        return US_INDICES.contains(&ticker);
+    }
+    !ticker.contains('.')
+        && !is_crypto_ticker(ticker)
+        && !is_futures_ticker(ticker)
+        && !is_fx_ticker(ticker)
+}
+
+/// The last New York weekday whose session had closed by `at`. Holidays are not
+/// known here: a day without trades simply yields no bars.
+fn last_closed_new_york_session(at: DateTime<Utc>) -> NaiveDate {
+    use chrono::Datelike as _;
+    let (mut day, minute) = crate::finance::new_york_date_and_minutes(at);
+    if minute < 16 * 60 + 15 {
+        day -= Duration::days(1);
+    }
+    while day.weekday().num_days_from_monday() >= 5 {
+        day -= Duration::days(1);
+    }
+    day
+}
+
+/// One daily bar per New York date after `after` and up to `through`, built
+/// from regular-session intraday bars.
+fn daily_bars_from_intraday(bars: &[Candle], after: NaiveDate, through: NaiveDate) -> Vec<Candle> {
+    let mut days: BTreeMap<NaiveDate, Candle> = BTreeMap::new();
+    for b in bars {
+        let (day, minute) = crate::finance::new_york_date_and_minutes(b.t);
+        if day <= after || day > through || !(9 * 60 + 30..16 * 60).contains(&minute) {
+            continue;
+        }
+        match days.get_mut(&day) {
+            None => {
+                days.insert(day, b.clone());
+            }
+            Some(d) => {
+                d.h = d.h.max(b.h);
+                d.l = d.l.min(b.l);
+                d.c = b.c;
+                d.v = d.v.zip(b.v).map(|(x, y)| x + y);
+            }
+        }
+    }
+    days.into_values().collect()
+}
+
+/// A notice when the window holds the week in which Yahoo's front-month index
+/// future moves to the next contract. The chain is not adjusted, so the step
+/// (about a quarter of interest, often near 1%) reads like a market move.
+fn index_future_roll_notice(
+    ticker: &str,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Option<String> {
+    use chrono::Datelike as _;
+    let (root, exchange) = match ticker {
+        "ES=F" => ("ES", "CME"),
+        "NQ=F" => ("NQ", "CME"),
+        "RTY=F" => ("RTY", "CME"),
+        "YM=F" => ("YM", "CBT"),
+        _ => return None,
+    };
+    let codes = [(3u32, 'H', "Mar"), (6, 'M', "Jun"), (9, 'U', "Sep"), (12, 'Z', "Dec")];
+    let mut latest = None;
+    for year in start.year()..=end.year() {
+        for (i, (month, _, name)) in codes.iter().enumerate() {
+            let expiry =
+                NaiveDate::from_weekday_of_month_opt(year, *month, chrono::Weekday::Fri, 3)?;
+            let monday = expiry - Duration::days(4);
+            if start.date_naive() <= expiry && end.date_naive() >= monday {
+                let (_, next_code, next_name) = codes[(i + 1) % 4];
+                let next_year = if i == 3 { year + 1 } else { year };
+                latest = Some(format!(
+                    "{ticker} is Yahoo's front-month chain. In the week of {monday} it moved from the {name} {:02} to the {next_name} {:02} contract with no adjustment, so the step between them is not a market move, and the newer contract can sit about 1% above the cash index. For one contract throughout, use {root}{next_code}{:02}.{exchange}; for the index itself use the cash ticker.",
+                    year % 100, next_year % 100, next_year % 100
+                ));
+            }
+        }
+    }
+    latest
 }
 
 fn yahoo_alias_ticker(ticker: &str) -> Option<&'static str> {
@@ -382,13 +480,15 @@ async fn fetch_yahoo_series(
 
     // Fetch all tickers concurrently (up to 8 in flight).
     use futures::stream::{self, StreamExt};
-    let results: Vec<std::result::Result<TickerSeries, TimeseriesError>> =
+    type Served = (TickerSeries, Vec<TimeseriesError>);
+    let results: Vec<std::result::Result<Served, TimeseriesError>> =
         stream::iter(tickers.iter().map(|ticker| {
             let ticker = ticker.clone();
             async move {
-                let aligned_intraday = is_crypto_ticker(&ticker)
-                    || is_futures_ticker(&ticker)
-                    || is_fx_ticker(&ticker);
+                let request_ticker = normalize_yahoo_request_ticker(&ticker);
+                let is_fx = is_fx_ticker(&request_ticker);
+                let aligned_intraday =
+                    is_crypto_ticker(&ticker) || is_futures_ticker(&ticker) || is_fx;
                 let (interval, base_span) =
                     yahoo_base_interval(granularity, aligned_intraday, end - start).map_err(
                         |message| TimeseriesError {
@@ -427,13 +527,14 @@ async fn fetch_yahoo_series(
                         });
                     }
                 }
-                let request_ticker = normalize_yahoo_request_ticker(&ticker);
+                let mut notices = Vec::new();
                 let quotes = yahoo_fetch_quotes_retry(
                     &request_ticker,
                     start_ts,
                     end_ts,
                     interval,
                     include_prepost,
+                    3,
                 )
                 .await
                 .map_err(|err| TimeseriesError {
@@ -475,7 +576,7 @@ async fn fetch_yahoo_series(
                 // Crypto and currencies trade through a past cutoff, so the
                 // bar that contains it also holds later trades. Rebuild that
                 // bar from finer ones; without them, leave it out.
-                if (is_crypto_ticker(&ticker) || is_fx_ticker(&ticker)) && end < Utc::now() {
+                if (is_crypto_ticker(&ticker) || is_fx) && end < Utc::now() {
                     if let Some(open) = candles.last().map(|c| c.t).filter(|t| *t + base_step > end) {
                         let recent = Utc::now() - end < Duration::days(50);
                         let (fine, fine_step) = if intraday {
@@ -490,7 +591,7 @@ async fn fetch_yahoo_series(
                             let from = time::OffsetDateTime::from_unix_timestamp(open.timestamp());
                             if let Ok(from) = from {
                                 if let Ok(quotes) = yahoo_fetch_quotes_retry(
-                                    &request_ticker, from, end_ts, fine, true,
+                                    &request_ticker, from, end_ts, fine, true, 3,
                                 )
                                 .await
                                 {
@@ -515,6 +616,54 @@ async fn fetch_yahoo_series(
                         candles.extend(bar_up_to(open, &bars, fine_step, end));
                     }
                 }
+                // Yahoo can publish a session's daily bar hours after the close,
+                // while the intraday bars for it are already there.
+                if interval == "1d"
+                    && trades_new_york_hours(&request_ticker)
+                    && Utc::now() - end < Duration::days(50)
+                {
+                    if let Some(last) = candles.last() {
+                        let after = crate::finance::new_york_date_and_minutes(last.t).0;
+                        let through = last_closed_new_york_session(end);
+                        let from = time::OffsetDateTime::from_unix_timestamp(last.t.timestamp());
+                        if let (true, Ok(from)) = (after < through, from) {
+                            let bars: Vec<Candle> = yahoo_fetch_quotes_retry(
+                                &request_ticker, from, end_ts, "5m", false, 1,
+                            )
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(|q| {
+                                Some(Candle {
+                                    t: Utc.timestamp_opt(q.timestamp as i64, 0).single()?,
+                                    o: q.open,
+                                    h: q.high,
+                                    l: q.low,
+                                    c: q.close,
+                                    v: Some(q.volume as f64),
+                                    kind: None,
+                                })
+                            })
+                            .collect();
+                            let built = daily_bars_from_intraday(&bars, after, through);
+                            if !built.is_empty() {
+                                let days = built
+                                    .iter()
+                                    .map(|c| c.t.date_naive().to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                notices.push(TimeseriesError {
+                                    ticker: ticker.clone(),
+                                    stage: Some("data_quality".to_string()),
+                                    message: format!(
+                                        "Yahoo had not published the daily bar for {days} yet, so it is built from 5-minute bars of the regular session. The official close and volume can differ slightly."
+                                    ),
+                                });
+                                candles.extend(built);
+                            }
+                        }
+                    }
+                }
                 let candles = if requested_step == base_step {
                     candles
                 } else {
@@ -529,12 +678,25 @@ async fn fetch_yahoo_series(
                     });
                 }
 
-                Ok(TickerSeries {
-                    ticker: ticker.clone(),
-                    candles,
-                    source: Some("yahoo".to_string()),
-                    upstream_id: Some(ticker.clone()),
-                })
+                if let Some(message) =
+                    index_future_roll_notice(&request_ticker.to_ascii_uppercase(), start, end)
+                {
+                    notices.push(TimeseriesError {
+                        ticker: ticker.clone(),
+                        stage: Some("data_quality".to_string()),
+                        message,
+                    });
+                }
+                Ok((
+                    TickerSeries {
+                        ticker: ticker.clone(),
+                        candles,
+                        source: Some("yahoo".to_string()),
+                        upstream_id: Some(request_ticker),
+                        meta: None,
+                    },
+                    notices,
+                ))
             }
         }))
         .buffer_unordered(8)
@@ -545,7 +707,10 @@ async fn fetch_yahoo_series(
     let mut errors = Vec::new();
     for result in results {
         match result {
-            Ok(series) => out.push(series),
+            Ok((series, notices)) => {
+                out.push(series);
+                errors.extend(notices);
+            }
             Err(err) => errors.push(err),
         }
     }
@@ -555,7 +720,11 @@ async fn fetch_yahoo_series(
 
 #[cfg(test)]
 mod tests {
-    use super::{bar_up_to, fx_session_state, yahoo_alias_ticker, yahoo_base_interval};
+    use super::{
+        bar_up_to, currency_pair_symbol, daily_bars_from_intraday, fx_session_state,
+        index_future_roll_notice, last_closed_new_york_session, trades_new_york_hours,
+        yahoo_alias_ticker, yahoo_base_interval,
+    };
     use crate::finance::{Candle, Span, SpanUnit};
     use chrono::{Duration, TimeZone, Utc};
 
@@ -571,6 +740,53 @@ mod tests {
         let cut = bar_up_to(day, &bars, step, day + Duration::hours(22)).expect("bar");
         assert_eq!((cut.t, cut.o, cut.h, cut.l, cut.c), (day, 100.0, 111.0, 99.0, 110.0));
         assert!(bar_up_to(day, &[], step, day + Duration::hours(22)).is_none());
+    }
+
+    #[test]
+    fn a_missing_daily_bar_is_built_from_the_regular_session() {
+        // 2026-12-16 13:02 UTC: Tuesday the 15th has closed, Wednesday has not.
+        let asked = Utc.with_ymd_and_hms(2026, 12, 16, 13, 2, 0).unwrap();
+        let tuesday = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        assert_eq!(last_closed_new_york_session(asked), tuesday);
+        // Sunday falls back to Friday.
+        let sunday = Utc.with_ymd_and_hms(2026, 12, 13, 15, 0, 0).unwrap();
+        assert_eq!(last_closed_new_york_session(sunday).to_string(), "2026-12-11");
+
+        let bar = |d: u32, h: u32, m: u32, c: f64| Candle {
+            t: Utc.with_ymd_and_hms(2026, 12, d, h, m, 0).unwrap(),
+            o: c, h: c + 1.0, l: c - 1.0, c, v: Some(10.0), kind: None,
+        };
+        let bars = [
+            bar(14, 20, 55, 1.0), bar(15, 14, 25, 900.0), bar(15, 14, 30, 100.0),
+            bar(15, 20, 55, 110.0), bar(15, 21, 0, 900.0), bar(16, 14, 30, 5.0),
+        ];
+        let built = daily_bars_from_intraday(&bars, tuesday - Duration::days(1), tuesday);
+        assert_eq!(built.len(), 1);
+        let b = &built[0];
+        assert_eq!((b.o, b.h, b.l, b.c, b.v), (100.0, 111.0, 99.0, 110.0, Some(20.0)));
+        assert!(trades_new_york_hours("SPY") && trades_new_york_hours("^GSPC"));
+        for t in ["ES=F", "VND=X", "BTC-USD", "300705.SZ", "^N225"] {
+            assert!(!trades_new_york_hours(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn the_roll_notice_names_both_contracts() {
+        let at = |m: u32, d: u32| Utc.with_ymd_and_hms(2026, m, d, 0, 0, 0).unwrap();
+        let note = index_future_roll_notice("ES=F", at(12, 14), at(12, 16)).unwrap();
+        assert!(note.contains("2026-12-14") && note.contains("Dec 26") && note.contains("ESH27.CME"), "{note}");
+        assert!(index_future_roll_notice("ES=F", at(11, 2), at(12, 10)).is_none());
+        assert!(index_future_roll_notice("CL=F", at(12, 14), at(12, 16)).is_none());
+    }
+
+    #[test]
+    fn currency_pairs_are_recognized_and_stocks_are_not() {
+        for t in ["USDVND", "usd/vnd", "USD-VND"] {
+            assert_eq!(currency_pair_symbol(t).as_deref(), Some("USDVND=X"));
+        }
+        for t in ["GOOGLE", "BTC-USD", "USDUSD", "SPY", "EURUSD=X"] {
+            assert_eq!(currency_pair_symbol(t), None, "{t}");
+        }
     }
 
     #[test]
@@ -653,13 +869,13 @@ async fn yahoo_fetch_quotes_retry(
     end: time::OffsetDateTime,
     interval: &str,
     include_prepost: bool,
+    attempts: usize,
 ) -> Result<Vec<yahoo_finance_api::Quote>> {
-    const MAX_ATTEMPTS: usize = 3;
     let mut last_err: Option<String> = None;
     let mut connector = yahoo_finance_api::YahooConnector::new()
         .map_err(|e| Error::Provider(format!("yahoo init failed: {e}")))?;
 
-    for attempt in 0..MAX_ATTEMPTS {
+    for attempt in 0..attempts {
 
         let resp = if include_prepost {
             connector
@@ -699,8 +915,13 @@ async fn yahoo_fetch_quotes_retry(
             }
         }
 
-        if attempt + 1 < MAX_ATTEMPTS {
-            let backoff_ms = 250u64.saturating_mul((attempt as u64) + 1);
+        if attempt + 1 < attempts {
+            // A refusal page (429, or HTML where JSON belongs) needs longer
+            // than a dropped connection.
+            let refused = last_err
+                .as_deref()
+                .is_some_and(|e| e.contains("expected value") || e.contains("Too many"));
+            let backoff_ms = (if refused { 1_200u64 } else { 250 }) * (attempt as u64 + 1);
             tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
             // Fresh connector on retry to reset TLS/cookie state.
             if let Ok(fresh) = yahoo_finance_api::YahooConnector::new() {
@@ -709,9 +930,14 @@ async fn yahoo_fetch_quotes_retry(
         }
     }
 
+    let last_err = last_err.unwrap_or_else(|| "unknown error".to_string());
+    if last_err.contains("expected value") || last_err.contains("Too many") {
+        return Err(Error::Provider(format!(
+            "yahoo refused the request for '{ticker}' {attempts} times (rate limiting this network, http 429 or a web page instead of data). The ticker may be fine: retry in a minute"
+        )));
+    }
     Err(Error::Provider(format!(
-        "yahoo returned no data for '{ticker}' ({})",
-        last_err.unwrap_or_else(|| "unknown error".to_string())
+        "yahoo returned no data for '{ticker}' ({last_err})"
     )))
 }
 

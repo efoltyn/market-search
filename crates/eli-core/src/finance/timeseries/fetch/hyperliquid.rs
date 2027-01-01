@@ -399,6 +399,7 @@ pub(crate) async fn fetch_hyperliquid_series(
             candles,
             source: Some("hyperliquid".to_string()),
             upstream_id: Some(coin),
+            meta: None,
         });
     }
 

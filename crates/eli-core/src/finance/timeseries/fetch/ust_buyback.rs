@@ -403,6 +403,7 @@ pub(crate) async fn fetch_buyback_series(
             candles,
             source: Some("treasury_fiscaldata".to_string()),
             upstream_id: Some(format!("buybacks_operations:{bucket:?}:{field:?}")),
+            meta: None,
         });
     }
 

@@ -524,7 +524,7 @@ fn odds_market_stdout_row(row: &serde_json::Value) -> serde_json::Value {
     // Venue-provided extras, kept only when a row carries them: settlement
     // (result, settled_at), the venue's own day-ago move (chg_24h_pp), and
     // the book when --orderbook asked for it.
-    for key in ["result", "settled_at", "chg_24h_pp", "orderbook", "orderbook_timestamp", "combo"] {
+    for key in ["result", "settled_at", "chg_24h_pp", "orderbook", "orderbook_timestamp", "combo", "fees"] {
         if let Some(v) = row.get(key).filter(|v| !v.is_null()) {
             out[key] = v.clone();
         }
@@ -935,12 +935,92 @@ fn scrub_empty_odds_bookkeeping(value: &mut serde_json::Value) {
     }
 }
 
+/// Says so when no returned row has every word of the query: a search always
+/// gives its nearest markets, and a caller after one exact contract ("bitcoin
+/// 250000 2028") must not take a 2026 market for it.
+fn odds_match_note(resp: &serde_json::Value) -> Option<String> {
+    let digits = |text: &str| -> String {
+        // 250,000 and $250k read as 250000.
+        let text = text.to_ascii_lowercase().replace(',', "");
+        text.split(|c: char| !c.is_ascii_alphanumeric())
+            .map(|w| match w.strip_suffix('k') {
+                Some(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => format!("{n}000"),
+                _ => w.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    const FILLER: &[&str] = &[
+        "after", "and", "are", "be", "before", "by", "can", "do", "does", "exact", "from", "get",
+        "how", "market", "markets", "new", "next", "odds", "on", "or", "over", "than", "that",
+        "there", "this", "under", "what", "when", "which", "who", "with",
+    ];
+    let query = digits(resp.get("query")?.as_str()?);
+    let terms: Vec<&str> = query
+        .split_whitespace()
+        .filter(|t| !live_is_stopword(t) && !FILLER.contains(t))
+        .filter(|t| t.len() > 1 || t.bytes().all(|b| b.is_ascii_digit()))
+        .collect();
+    let rows: Vec<String> = ["events", "markets"]
+        .iter()
+        .filter_map(|k| resp.get(*k)?.as_array())
+        .flatten()
+        .map(|row| digits(&row.to_string()))
+        .collect();
+    if terms.is_empty() || rows.is_empty() {
+        return None;
+    }
+    let has = |row: &String, term: &str| {
+        let also = match term {
+            "bitcoin" => "btc",
+            "ethereum" => "eth",
+            "solana" => "sol",
+            "minute" | "minutes" => "min",
+            "down" => "up",
+            _ => term,
+        };
+        let stem = if term.len() > 4 { term.trim_end_matches('s') } else { term };
+        if term.bytes().all(|b| b.is_ascii_digit()) {
+            row.split(' ').any(|w| w == term)
+        } else {
+            row.contains(stem) || row.contains(also)
+        }
+    };
+    if rows.iter().any(|row| terms.iter().all(|t| has(row, t))) {
+        return None;
+    }
+    let missing: Vec<&str> = terms
+        .iter()
+        .copied()
+        .filter(|t| !rows.iter().any(|row| has(row, t)))
+        .collect();
+    let detail = if missing.is_empty() {
+        "each word appears only in separate results".to_string()
+    } else {
+        format!("in no result: {}", missing.join(", "))
+    };
+    Some(format!(
+        "No returned market matches every word of the query ({detail}). These are the nearest markets, not the exact contract."
+    ))
+}
+
 fn emit_odds_search_response(
     resp: &serde_json::Value,
     out_path: Option<&std::path::Path>,
     tool_name: &str,
     meta: &[String],
 ) -> Result<()> {
+    let note = odds_match_note(resp);
+    let with_note;
+    let resp = match &note {
+        Some(note) => {
+            let mut copy = resp.clone();
+            copy["match_note"] = serde_json::json!(note);
+            with_note = copy;
+            &with_note
+        }
+        None => resp,
+    };
     if let Some(out_path) = out_path {
         let wr = write_json_out_with_meta(out_path.to_path_buf(), resp, tool_name, meta)?;
         println!(
@@ -955,6 +1035,9 @@ fn emit_odds_search_response(
 
     let mut compact = compact_odds_search_stdout_payload(resp);
     scrub_empty_odds_bookkeeping(&mut compact);
+    if let Some(note) = &note {
+        compact["match_note"] = serde_json::json!(note);
+    }
     round_json_floats(&mut compact);
     let json = json_to_stdout_string(&compact)?;
     audit_set_summary(serde_json::json!({
@@ -5329,4 +5412,34 @@ pub(crate) fn emit_tool_payload<T: serde::Serialize>(value: &T) -> Result<()> {
     round_json_floats(&mut v);
     println!("{}", json_to_stdout_string(&v)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod match_note_tests {
+    use super::{kalshi_short_market_query, kalshi_wants_short_markets, odds_match_note};
+
+    #[test]
+    fn a_search_says_when_nothing_matches_every_word() {
+        let resp = |q: &str, title: &str| serde_json::json!({
+            "query": q, "events": [], "markets": [{"ticker": "X", "title": title}]
+        });
+        let note = odds_match_note(&resp("Bitcoin 250000 2028", "Bitcoin above $100,000 in 2026")).unwrap();
+        assert!(note.contains("250000, 2028"), "{note}");
+        for (q, t) in [
+            ("bitcoin 250000 2028", "BTC above $250k before 2028?"),
+            ("will there be a recession", "US recession in 2027"),
+            ("tariffs", "New tariff on steel"),
+        ] {
+            assert_eq!(odds_match_note(&resp(q, t)), None, "{q}");
+        }
+    }
+
+    #[test]
+    fn short_market_queries_use_kalshi_names() {
+        assert_eq!(kalshi_short_market_query("bitcoin 5 minute").as_deref(), Some("BTC 15 min"));
+        assert_eq!(kalshi_short_market_query("eth 15m").as_deref(), Some("eth 15 min"));
+        assert_eq!(kalshi_short_market_query("minimum wage"), None);
+        assert!(kalshi_wants_short_markets("btc price up or down"));
+        assert!(!kalshi_wants_short_markets("bitcoin 2028"));
+    }
 }

@@ -15,3 +15,5 @@ pub use fetch::is_deribit_ticker;
 pub use fetch::is_secnav_ticker;
 pub use fetch::is_pyth_ticker;
 pub use fetch::resample_candles;
+pub use fetch::currency_pair_symbol;
+pub(crate) use fetch::is_currency_code;

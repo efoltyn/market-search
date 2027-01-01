@@ -328,7 +328,11 @@ pub(crate) async fn fetch_binance_series(
     let (interval, interval_secs) = binance_best_interval(granularity);
     let needs_resample = interval_secs != granularity.approx_duration().num_seconds();
     let start_ms = start.timestamp_millis();
-    let end_ms = end.timestamp_millis();
+    // `end` is exclusive: a bar that opens exactly at it lies outside the window.
+    let end_ms = end.timestamp_millis() - 1;
+    // A cutoff in the past. (Without one, `end` is now, rounded down to five
+    // minutes, and the bar still forming belongs in the answer.)
+    let past_cutoff = Utc::now() - end > Duration::minutes(10);
 
     let mut out = Vec::new();
     let mut errors = Vec::new();
@@ -400,6 +404,23 @@ pub(crate) async fn fetch_binance_series(
         let mut candles = result.candles;
         candles.sort_by_key(|c| c.t);
         candles.dedup_by_key(|c| c.t);
+        // The bar that holds a past cutoff also holds later trades. Rebuild it
+        // from finer bars that finish by the cutoff, or leave it out.
+        let step = Duration::seconds(interval_secs);
+        if let Some(open) = candles
+            .last()
+            .map(|c| c.t)
+            .filter(|t| past_cutoff && *t + step > end)
+        {
+            candles.pop();
+            if interval_secs > 900 {
+                let fine = binance_fetch_route(
+                    client, &route, "15m", open.timestamp_millis(), end_ms,
+                )
+                .await;
+                candles.extend(bar_up_to(open, &fine.candles, Duration::minutes(15), end));
+            }
+        }
         if needs_resample {
             candles = resample_candles(&candles, start, granularity.approx_duration());
         }
@@ -455,6 +476,7 @@ pub(crate) async fn fetch_binance_series(
             candles,
             source: Some(route.venue.source().to_string()),
             upstream_id: Some(route.symbol),
+            meta: None,
         });
     }
 

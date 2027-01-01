@@ -929,6 +929,7 @@ pub(crate) async fn fetch_cboe_series(
             candles,
             source: Some(source.to_string()),
             upstream_id: Some(upstream),
+            meta: None,
         });
     }
 

@@ -598,6 +598,7 @@ pub(crate) async fn fetch_etf_flow_series(
             candles,
             source: Some(format!("etf_{}", family.name())),
             upstream_id: Some(spec.symbol.clone()),
+            meta: None,
         });
     }
 

@@ -1029,6 +1029,8 @@ fn mcp_timeseries_stdio_summary(v: &serde_json::Value) -> String {
         #[serde(skip_serializing_if = "Option::is_none")]
         stage: Option<String>,
         message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        retry_after_seconds: Option<u64>,
     }
 
     #[derive(serde::Serialize)]
@@ -1075,6 +1077,7 @@ fn mcp_timeseries_stdio_summary(v: &serde_json::Value) -> String {
                         Some(message) => clip(message, MAX_MESSAGE_CHARS),
                         None => clip(&item.to_string(), MAX_MESSAGE_CHARS),
                     },
+                    retry_after_seconds: item.get("retry_after_seconds").and_then(|x| x.as_u64()),
                 }
             })
             .collect();
@@ -1094,6 +1097,9 @@ fn mcp_timeseries_stdio_summary(v: &serde_json::Value) -> String {
     let (errors, errors_more) = issues("errors");
     let (notices, notices_more) = issues("notices");
     let summary = mcp_timeseries_summary(v);
+    let compact = v
+        .pointer("/series/0/columns")
+        .is_some_and(|columns| columns.is_object());
 
     let members = Members {
         status: v
@@ -1105,9 +1111,13 @@ fn mcp_timeseries_stdio_summary(v: &serde_json::Value) -> String {
         errors_more,
         notices,
         notices_more,
-        schema: summary
-            .is_some()
-            .then_some(".series[].{ticker,candles[].{t,o,h,l,c,v}}"),
+        schema: if compact {
+            Some(".series[].{ticker,meta,columns.{t[],o[],h[],l[],c[],v[]}} (o, h, l equal c and v is zero when absent)")
+        } else {
+            summary
+                .is_some()
+                .then_some(".series[].{ticker,candles[].{t,o,h,l,c,v}}")
+        },
         summary,
     };
     match serde_json::to_string(&members) {
@@ -1210,6 +1220,11 @@ fn mcp_build_summary(tool: &str, output: &str) -> String {
                 .and_then(|s| s.as_str())
                 .map(|s| format!(",\"change_baseline_as_of\":\"{}\"", &s[..16.min(s.len())]))
                 .unwrap_or_default();
+            let match_note = v
+                .get("match_note")
+                .filter(|n| n.is_string())
+                .map(|n| format!(",\"match_note\":{n}"))
+                .unwrap_or_default();
             // Grouped events that carry legs (Kalshi): one line per event with
             // its distribution, so the summary shows whole outcome sets.
             let event_lines: Vec<String> = v
@@ -1267,7 +1282,7 @@ fn mcp_build_summary(tool: &str, output: &str) -> String {
                 )
             };
             format!(
-                "\"query\":\"{}\",\"total_markets\":{},\"total_vol_usd\":{:.0},\"sources\":\"kalshi:{} poly:{}\"{},\"_schema\":\".markets[].{{title,probability_yes,volume_usd,source,ticker,event_ticker}}\",\"top\":[{}]{}",
+                "\"query\":\"{}\"{match_note},\"total_markets\":{},\"total_vol_usd\":{:.0},\"sources\":\"kalshi:{} poly:{}\"{},\"_schema\":\".markets[].{{title,probability_yes,volume_usd,source,ticker,event_ticker}}\",\"top\":[{}]{}",
                 query, total, total_vol_usd, kalshi_count, poly_count, sync_age,
                 lines.iter()
                     .map(|l| format!("\"{}\"", l.replace('"', "'")))
@@ -2111,6 +2126,9 @@ fn mcp_build_cli_args(tool: &str, args: &serde_json::Value) -> anyhow::Result<Ve
             }
             if let Some(max_pts) = args.get("max_points_per_ticker").and_then(|n| n.as_u64()) {
                 v.extend([s("--max-points-per-ticker"), max_pts.to_string()]);
+            }
+            if args.get("compact").and_then(|c| c.as_bool()).unwrap_or(false) {
+                v.push(s("--compact"));
             }
             if let Some(account) = args.get("ibkr_account").and_then(|a| a.as_str()) {
                 v.extend([s("--ibkr-account"), s(account)]);

@@ -214,6 +214,7 @@ pub(crate) async fn fetch_fred_series(
                     candles,
                     source: Some("fred".to_string()),
                     upstream_id: Some(series_id_url.clone()),
+                    meta: None,
                 })
             }
         }))

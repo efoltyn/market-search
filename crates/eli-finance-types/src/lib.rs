@@ -420,6 +420,10 @@ pub struct TickerSeries {
     /// upstream_id="FUT:CL:NYMEX". Lets callers reconstruct the upstream URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_id: Option<String>,
+    /// Facts about the instrument that the candles cannot carry. For a Kalshi
+    /// leg: open and close time, strike, result, and the unit of `v`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1164,6 +1168,10 @@ pub struct FundamentalsMetrics {
     /// `price_as_of`; the internal endpoint is not named in output.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub price_provider: Option<String>,
+    /// Currency of current_price and market_cap. The statements use the
+    /// response's `currency`, which can differ (HSBC in Hong Kong: HKD and USD).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_currency: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1903,10 +1911,16 @@ pub struct EarningsScheduleEvent {
     pub market_cap: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fiscal_quarter_ending: Option<String>,
+    /// Fiscal period being reported, such as "Q4 FY2026".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fiscal_period: Option<String>,
     /// EPS estimate in USD (e.g. 1.06). Parsed from "$1.06"-style strings;
     /// null when source value is missing or unparseable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eps_forecast: Option<f64>,
+    /// Reported EPS, once the company has reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eps_actual: Option<f64>,
     /// Number of analyst estimates (e.g. 11). Null when missing/unparseable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_of_estimates: Option<u32>,

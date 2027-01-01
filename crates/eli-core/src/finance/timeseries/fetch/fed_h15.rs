@@ -81,6 +81,7 @@ pub(crate) async fn fetch_h15_yield_curve(
             candles,
             source: Some("fed_h15".to_string()),
             upstream_id: Some(requested_ticker),
+            meta: None,
         });
     }
 
@@ -155,6 +156,7 @@ fn parse_h15_csv(body: &str) -> Result<Vec<TickerSeries>> {
             candles: std::mem::take(&mut series_map[i]),
             source: Some("fed_h15".to_string()),
             upstream_id: Some(ticker_name.to_string()),
+            meta: None,
         });
     }
 

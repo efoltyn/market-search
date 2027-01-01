@@ -49,6 +49,7 @@ pub async fn fetch(
                     candles,
                     source: Some("yahoo".to_string()),
                     upstream_id: Some(upstream),
+                    meta: None,
                 });
             },
             Err(e) => {

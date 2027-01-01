@@ -11,38 +11,14 @@ struct V7Quote {
 }
 
 async fn fetch_v7_quote(ticker: &str) -> V7Quote {
-    let jar = std::sync::Arc::new(reqwest::cookie::Jar::default());
-    let client = match reqwest::Client::builder()
-        .timeout(StdDuration::from_secs(10))
-        .cookie_provider(jar)
-        .user_agent("Mozilla/5.0")
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return V7Quote::default(),
-    };
-
-    // Initialize cookies, then get crumb.
-    let _ = client.get("https://fc.yahoo.com").send().await;
-    let crumb = match client.get(YAHOO_CRUMB_URL).send().await {
-        Ok(r) if r.status().is_success() => r.text().await.unwrap_or_default(),
-        _ => return V7Quote::default(),
-    };
-    if crumb.is_empty() {
+    let Ok(body) = crate::finance::yahoo_session::get_json(
+        "https://query2.finance.yahoo.com/v7/finance/quote",
+        &[("symbols", ticker.to_string())],
+        "yahoo quote",
+    )
+    .await
+    else {
         return V7Quote::default();
-    }
-
-    let url = format!(
-        "https://query2.finance.yahoo.com/v7/finance/quote?symbols={}&crumb={}",
-        urlencoding::encode(ticker),
-        urlencoding::encode(&crumb),
-    );
-    let body: serde_json::Value = match client.get(&url).send().await {
-        Ok(r) if r.status().is_success() => match r.json().await {
-            Ok(v) => v,
-            Err(_) => return V7Quote::default(),
-        },
-        _ => return V7Quote::default(),
     };
 
     let row = body
@@ -62,8 +38,9 @@ async fn fetch_v7_quote(ticker: &str) -> V7Quote {
 /// `meta` block. This needs no crumb/cookie and is the same endpoint the timeseries
 /// path uses, so it is the authoritative "last price + as-of" for a ticker. The v10
 /// quoteSummary price (`financialData.currentPrice`) can lag the live tape intraday;
-/// v8 `regularMarketPrice`/`regularMarketTime` does not. Returns (price, epoch_secs).
-async fn fetch_live_price(ticker: &str) -> Option<(f64, i64)> {
+/// v8 `regularMarketPrice`/`regularMarketTime` does not. Returns the price, its
+/// epoch seconds, and the currency it is quoted in.
+async fn fetch_live_price(ticker: &str) -> Option<(f64, i64, Option<String>)> {
     let client = reqwest::Client::builder()
         .timeout(StdDuration::from_secs(10))
         .user_agent("Mozilla/5.0")
@@ -85,7 +62,11 @@ async fn fetch_live_price(ticker: &str) -> Option<(f64, i64)> {
         .and_then(|t| t.as_i64())
         .unwrap_or(0);
     if price.is_finite() && price > 0.0 {
-        Some((price, ts))
+        let currency = meta
+            .get("currency")
+            .and_then(|c| c.as_str())
+            .map(str::to_string);
+        Some((price, ts, currency))
     } else {
         None
     }
@@ -97,18 +78,14 @@ pub async fn fetch_fundamentals(req: FundamentalsRequest) -> Result<Fundamentals
         return Err(Error::InvalidInput("ticker is required".to_string()));
     }
 
-    let mut connector = yahoo_finance_api::YahooConnector::new()
-        .map_err(|e| Error::Provider(format!("yahoo init failed: {e}")))?;
-
-    // Fan out the v10 quoteSummary (via the upstream connector) and the v7 quote
+    // Fan out the v10 quoteSummary and the v7 quote
     // call in parallel — v7 is the only path that exposes `priceEpsCurrentYear`,
     // which is what Yahoo's UI shows as "Forward P/E".
-    let info_fut = connector.get_ticker_info(&ticker);
+    let info_fut = crate::finance::yahoo_session::quote_summary(&ticker);
     let v7_fut = fetch_v7_quote(&ticker);
     let live_fut = fetch_live_price(&ticker);
     let (info_res, v7, live_price) = tokio::join!(info_fut, v7_fut, live_fut);
-    let info = info_res
-        .map_err(|e| Error::Provider(format!("yahoo fundamentals failed for '{ticker}': {e}")))?;
+    let info = info_res?;
 
     let qs = info
         .quote_summary
@@ -225,6 +202,7 @@ pub async fn fetch_fundamentals(req: FundamentalsRequest) -> Result<Fundamentals
         dividend_yield: summary.and_then(|s| s.dividend_yield),
         price_as_of: None,
         price_provider: None,
+        quote_currency: None,
     };
 
     // ── Freshness + price-derived recompute ──────────────────────────────────
@@ -236,22 +214,27 @@ pub async fn fetch_fundamentals(req: FundamentalsRequest) -> Result<Fundamentals
     // USD reporters (so they are internally consistent with that one price), and
     // always expose `price_as_of` so a consumer can see the data's age.
     let round2 = |x: f64| (x * 100.0).round() / 100.0;
-    let is_usd = currency
-        .as_deref()
-        .map(|c| c.eq_ignore_ascii_case("USD"))
-        .unwrap_or(true);
+    // The price and the statements can be in different currencies: HSBC trades
+    // in HKD in Hong Kong and reports in USD. Ratios that divide one by the
+    // other mean something only when the two match.
+    let quote_currency = live_price
+        .as_ref()
+        .and_then(|(_, _, c)| c.clone())
+        .or_else(|| summary.and_then(|s| s.currency.clone()));
+    let same_currency = same_currency(quote_currency.as_deref(), currency.as_deref());
     let (live_px, price_as_of, price_provider) = match live_price {
-        Some((px, ts)) if ts > 0 => (
+        Some((px, ts, _)) if ts > 0 => (
             Some(px),
             chrono::DateTime::from_timestamp(ts, 0).map(|d: DateTime<Utc>| d.to_rfc3339()),
             Some("yahoo".to_string()),
         ),
-        Some((px, _)) => (Some(px), None, Some("yahoo".to_string())),
+        Some((px, _, _)) => (Some(px), None, Some("yahoo".to_string())),
         None => (metrics.current_price, None, Some("yahoo".to_string())),
     };
     if let Some(px) = live_px {
-        metrics.current_price = Some(round2(px));
-        if is_usd && !is_etf {
+        // As quoted. Rounding to cents loses real digits on currencies and funds.
+        metrics.current_price = Some(px);
+        if same_currency && !is_etf {
             // Recompute every price-derived multiple from this one fresh price so the
             // snapshot is internally consistent (market_cap = price×shares, etc.).
             if let Some(sh) = metrics.shares_outstanding {
@@ -295,18 +278,22 @@ pub async fn fetch_fundamentals(req: FundamentalsRequest) -> Result<Fundamentals
     metrics.price_as_of = price_as_of;
     metrics.price_provider = price_provider;
 
-    // Currency guard: for non-USD reporters (e.g. TWD-denominated ADRs like TSM),
-    // Yahoo divides a USD price by a local-currency book value, producing a
-    // dimensionally meaningless price_to_book and EV-ratio set. Null those rather
-    // than emit a confidently wrong number, and say why.
-    if !is_usd {
+    metrics.quote_currency = quote_currency.clone();
+
+    // Yahoo divides the quoted price by per-share figures in the reporting
+    // currency. When the two differ the result is a wrong number, so leave
+    // those ratios out and say why.
+    if !same_currency {
+        // The v7 figure divides an HKD price by USD earnings; the summary's does not.
+        metrics.forward_pe = summary.and_then(|s| s.forward_pe);
         metrics.price_to_book = None;
         metrics.enterprise_value = None;
         metrics.enterprise_to_revenue = None;
         metrics.enterprise_to_ebitda = None;
-        let ccy = currency.as_deref().unwrap_or("a non-USD currency");
+        let quoted = quote_currency.as_deref().unwrap_or("an unknown currency");
+        let reported = currency.as_deref().unwrap_or("an unknown currency");
         let msg = format!(
-            "financials reported in {ccy}; price_to_book and enterprise-value ratios are nulled because mixing a USD price with {ccy} book/statement values is not meaningful."
+            "price and market_cap are in {quoted}; the statements are in {reported}. price_to_book and the enterprise-value ratios are left out because they would divide one currency by the other."
         );
         note = Some(match note {
             Some(n) => format!("{n} | {msg}"),
@@ -358,4 +345,26 @@ pub async fn fetch_fundamentals(req: FundamentalsRequest) -> Result<Fundamentals
         profile,
         note,
     })
+}
+
+/// True when the quote and the statements share a currency, or Yahoo left one
+/// out. Case matters: GBp is pence and GBP is pounds.
+fn same_currency(quote: Option<&str>, reported: Option<&str>) -> bool {
+    match (quote, reported) {
+        (Some(q), Some(r)) => q == r,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_currency;
+
+    #[test]
+    fn a_hong_kong_price_is_not_divided_by_dollar_statements() {
+        assert!(!same_currency(Some("HKD"), Some("USD")));
+        assert!(!same_currency(Some("GBp"), Some("GBP")));
+        assert!(same_currency(Some("USD"), Some("USD")));
+        assert!(same_currency(Some("USD"), None));
+    }
 }

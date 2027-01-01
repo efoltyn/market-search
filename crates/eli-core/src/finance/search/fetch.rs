@@ -14,39 +14,69 @@ pub async fn fetch_search(req: SearchRequest) -> Result<SearchResponse> {
 
     // Yahoo search — instrument/ticker lookup.
     let mut yahoo_results = Vec::new();
-    let yahoo_resp = client
-        .get(YAHOO_SEARCH_URL)
-        .query(&[
-            ("q", query.as_str()),
-            ("quotesCount", "25"),
-            ("newsCount", "0"),
-        ])
-        .header("User-Agent", "Mozilla/5.0")
-        .send()
-        .await;
-
-    if let Ok(resp) = yahoo_resp {
-        if resp.status().is_success() {
-            if let Ok(json) = resp.json::<serde_json::Value>().await {
-                if let Some(quotes) = json["quotes"].as_array() {
-                    for q in quotes {
-                        let symbol = q["symbol"].as_str().unwrap_or_default();
-                        if symbol.is_empty() {
-                            continue;
-                        }
-                        yahoo_results.push(SearchItem {
-                            symbol: symbol.to_string(),
-                            name: q["shortname"]
-                                .as_str()
-                                .or(q["longname"].as_str())
-                                .map(|s| s.to_string()),
-                            exchange: Some(q["exchange"].as_str().unwrap_or_default().to_string()),
-                            asset_type: q["quoteType"].as_str().map(|s| s.to_string()),
-                            score: q["score"].as_f64(),
-                        });
-                    }
-                }
+    let mut yahoo_problem: Option<String> = None;
+    for attempt in 0..3u64 {
+        if attempt > 0 {
+            sleep(TokioDuration::from_millis(700 * attempt)).await;
+        }
+        let resp = client
+            .get(YAHOO_SEARCH_URL)
+            .query(&[
+                ("q", query.as_str()),
+                ("quotesCount", "25"),
+                ("newsCount", "0"),
+            ])
+            .header("User-Agent", "Mozilla/5.0")
+            .send()
+            .await;
+        let json = match resp {
+            Ok(r) if r.status().is_success() => r
+                .json::<serde_json::Value>()
+                .await
+                .map_err(|_| "a reply that was not JSON".to_string()),
+            Ok(r) => Err(format!("http {}", r.status().as_u16())),
+            Err(e) => Err(e.without_url().to_string()),
+        };
+        let json = match json {
+            Ok(json) => json,
+            Err(problem) => {
+                yahoo_problem = Some(problem);
+                continue;
             }
+        };
+        yahoo_problem = None;
+        for q in json["quotes"].as_array().into_iter().flatten() {
+            let symbol = q["symbol"].as_str().unwrap_or_default();
+            if symbol.is_empty() {
+                continue;
+            }
+            yahoo_results.push(SearchItem {
+                symbol: symbol.to_string(),
+                name: q["shortname"]
+                    .as_str()
+                    .or(q["longname"].as_str())
+                    .map(|s| s.to_string()),
+                exchange: Some(q["exchange"].as_str().unwrap_or_default().to_string()),
+                asset_type: q["quoteType"].as_str().map(|s| s.to_string()),
+                score: q["score"].as_f64(),
+            });
+        }
+        break;
+    }
+    // Yahoo's search does not find most currency pairs by name, though it
+    // serves their prices.
+    if let Some(symbol) = currency_pair_in_query(&query) {
+        if !yahoo_results.iter().any(|r| r.symbol == symbol) {
+            yahoo_results.insert(
+                0,
+                SearchItem {
+                    name: Some(format!("{}/{} exchange rate", &symbol[..3], &symbol[3..6])),
+                    symbol,
+                    exchange: Some("CCY".to_string()),
+                    asset_type: Some("CURRENCY".to_string()),
+                    score: None,
+                },
+            );
         }
     }
 
@@ -81,6 +111,11 @@ pub async fn fetch_search(req: SearchRequest) -> Result<SearchResponse> {
     // decision_trace carries only meaningful routing decisions (suppressions, overrides).
     // latency_ms used to be emitted on every response — it was debug noise, removed.
     let mut decision_trace: Vec<String> = Vec::new();
+    if let Some(problem) = yahoo_problem {
+        decision_trace.push(format!(
+            "yahoo_search_failed after 3 attempts ({problem}): an empty yahoo_results does not mean the instrument does not exist"
+        ));
+    }
     if suppressed_fred_count > 0 {
         decision_trace.push(format!(
             "suppressed_fred_results={} reason=common_noun_ambiguous yahoo_top_score={:.0}",
@@ -97,6 +132,61 @@ pub async fn fetch_search(req: SearchRequest) -> Result<SearchResponse> {
         fred_results,
         decision_trace,
     })
+}
+
+/// The Yahoo symbol when a query names a currency pair: two codes ("USD VND
+/// exchange rate"), or a currency by name ("vietnam dong"), quoted per dollar.
+fn currency_pair_in_query(query: &str) -> Option<String> {
+    use crate::finance::timeseries::{currency_pair_symbol, is_currency_code};
+    const NAMES: &[(&str, &str)] = &[
+        ("dong", "VND"), ("rupiah", "IDR"), ("rupee", "INR"), ("baht", "THB"),
+        ("ringgit", "MYR"), ("won", "KRW"), ("yuan", "CNY"), ("renminbi", "CNY"),
+        ("rand", "ZAR"), ("lira", "TRY"), ("zloty", "PLN"), ("forint", "HUF"),
+        ("koruna", "CZK"), ("shekel", "ILS"), ("naira", "NGN"), ("hryvnia", "UAH"),
+        ("yen", "JPY"), ("taka", "BDT"), ("tenge", "KZT"),
+    ];
+    let words: Vec<String> = query
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_uppercase)
+        .collect();
+    if let Some(pair) = words.iter().find_map(|w| currency_pair_symbol(w)) {
+        return Some(pair);
+    }
+    let codes: Vec<&String> = words.iter().filter(|w| is_currency_code(w)).collect();
+    if let [base, quote, ..] = codes.as_slice() {
+        return currency_pair_symbol(&format!("{base}{quote}"));
+    }
+    // A name alone can be a company too ("Rand Capital"), so it needs company.
+    let about_currency = words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "USD" | "DOLLAR" | "CURRENCY" | "FX" | "FOREX" | "EXCHANGE" | "VIETNAM" | "VIETNAMESE"
+                | "INDONESIAN" | "INDIAN" | "THAI" | "MALAYSIAN" | "KOREAN" | "CHINESE"
+                | "AFRICAN" | "TURKISH" | "POLISH" | "HUNGARIAN" | "CZECH" | "ISRAELI"
+                | "NIGERIAN" | "UKRAINIAN" | "JAPANESE"
+        )
+    });
+    NAMES
+        .iter()
+        .find(|(name, _)| words.iter().any(|w| w.eq_ignore_ascii_case(name)))
+        .filter(|_| about_currency)
+        .map(|(_, code)| format!("USD{code}=X"))
+}
+
+#[cfg(test)]
+mod currency_tests {
+    use super::currency_pair_in_query;
+
+    #[test]
+    fn a_currency_question_finds_its_pair() {
+        for q in ["USD VND exchange rate", "vietnam dong", "usd/vnd", "USDVND"] {
+            assert_eq!(currency_pair_in_query(q).as_deref(), Some("USDVND=X"), "{q}");
+        }
+        for q in ["Rand Capital", "apple", "try again", "google stock"] {
+            assert_eq!(currency_pair_in_query(q), None, "{q}");
+        }
+    }
 }
 
 /// Determine which provider is most relevant for this query.

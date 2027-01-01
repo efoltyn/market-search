@@ -399,6 +399,9 @@ fn shape_timeseries_response(
     if !notices.is_empty() {
         value["notices"] = serde_json::to_value(&notices).context("serialize notices")?;
     }
+    if let Some(errors) = value.get_mut("errors") {
+        group_repeated_errors(errors);
+    }
     // The dispatch-time `provider` lies on mixed calls (any FRED fallback —
     // even for a bare unknown ticker — used to flip it to "fred" over three
     // healthy yahoo series). `sources` is the truth; drop `provider` whenever
@@ -424,14 +427,90 @@ fn shape_timeseries_response(
     })
 }
 
+/// Three or more tickers that failed for the same reason become one entry with
+/// a `tickers` list; a rate limit also gets `retry_after_seconds`.
+fn group_repeated_errors(errors: &mut serde_json::Value) {
+    let Some(list) = errors.as_array() else { return };
+    let reason = |e: &serde_json::Value| (e["stage"].clone(), e["message"].clone());
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    for e in list {
+        if out.iter().any(|seen| reason(seen) == reason(e)) {
+            continue;
+        }
+        let same: Vec<&serde_json::Value> = list.iter().filter(|x| reason(x) == reason(e)).collect();
+        let mut entry = e.clone();
+        let message = e["message"].as_str().unwrap_or_default();
+        if message.contains("rate limiting") {
+            let secs = message.split_whitespace().find_map(|word| {
+                word.trim_end_matches(['.', ','])
+                    .strip_suffix('s')?
+                    .parse::<u64>()
+                    .ok()
+            });
+            if let Some(secs) = secs {
+                entry["retry_after_seconds"] = secs.into();
+            }
+        }
+        if same.len() < 3 {
+            for other in same {
+                let mut one = entry.clone();
+                one["ticker"] = other["ticker"].clone();
+                out.push(one);
+            }
+            continue;
+        }
+        entry["ticker"] = format!("{} tickers", same.len()).into();
+        entry["tickers"] = same.iter().map(|x| x["ticker"].clone()).collect();
+        out.push(entry);
+    }
+    *errors = out.into();
+}
+
+/// `--compact`: each series' candles as columns (arrays t, c, and o, h, l, v
+/// only when they say something), several times smaller than one object per
+/// candle.
+fn compact_candles(value: &mut serde_json::Value) {
+    for s in value["series"].as_array_mut().into_iter().flatten() {
+        let Some(obj) = s.as_object_mut() else { continue };
+        let Some(serde_json::Value::Array(candles)) = obj.remove("candles") else {
+            continue;
+        };
+        let column = |key: &str| -> Vec<serde_json::Value> {
+            candles.iter().map(|c| c.get(key).cloned().unwrap_or_default()).collect()
+        };
+        let close = column("c");
+        let mut columns = serde_json::Map::new();
+        columns.insert("t".into(), column("t").into());
+        for key in ["o", "h", "l"] {
+            let values = column(key);
+            if values != close {
+                columns.insert(key.into(), values.into());
+            }
+        }
+        columns.insert("c".into(), close.into());
+        let volume = column("v");
+        if volume.iter().any(|v| v.as_f64().unwrap_or(0.0) != 0.0) {
+            columns.insert("v".into(), volume.into());
+        }
+        obj.insert("columns".into(), columns.into());
+    }
+}
+
 /// Stdout: the shaped document, then
 /// - point-candle collapse + all-zero volume drop;
 /// - floats rounded to 7 significant digits (kills f32 feed noise like
 ///   747.4000244140625);
 /// - pretty JSON only at a terminal; compact for pipes/agents.
-fn emit_timeseries_stdout(resp: &eli_core::finance::TimeseriesResponse) -> Result<()> {
+fn emit_timeseries_stdout(
+    resp: &eli_core::finance::TimeseriesResponse,
+    compact: bool,
+) -> Result<()> {
     let mut shaped = shape_timeseries_response(resp)?;
-    collapse_point_candles(&mut shaped.value);
+    if compact {
+        compact_candles(&mut shaped.value);
+    } else {
+        collapse_point_candles(&mut shaped.value);
+    }
     round_json_floats(&mut shaped.value);
     let out = json_to_stdout_string(&shaped.value)?;
     audit_set_summary(serde_json::json!({
@@ -453,8 +532,12 @@ fn write_timeseries_out(
     out_path: PathBuf,
     resp: &eli_core::finance::TimeseriesResponse,
     meta_args: &[String],
+    compact: bool,
 ) -> Result<()> {
-    let shaped = shape_timeseries_response(resp)?;
+    let mut shaped = shape_timeseries_response(resp)?;
+    if compact {
+        compact_candles(&mut shaped.value);
+    }
     let json = serde_json::to_string_pretty(&shaped.value).context("serialize response")?;
     let wr = write_json_text_with_meta(
         out_path,
@@ -489,6 +572,7 @@ fn write_timeseries_out(
 }
 
 async fn cmd_finance_timeseries(args: FinanceTimeseriesArgs) -> Result<()> {
+    let compact = args.compact;
     if args.format.trim().to_ascii_lowercase() != "json" {
         anyhow::bail!("unsupported --format (only 'json' is implemented)");
     }
@@ -508,6 +592,12 @@ async fn cmd_finance_timeseries(args: FinanceTimeseriesArgs) -> Result<()> {
 
     // Auto-detect prediction market tickers mixed in with stock/FRED tickers.
     // KX* / KALSHI:* → Kalshi, pure numeric (6+ digits) / POLYMARKET:* → Polymarket.
+    // A bare futures root (CL) means the IBKR curve only while the caller has
+    // not named another provider: with provider=yahoo it is the stock.
+    let expand_futures = matches!(
+        args.provider.trim().to_ascii_lowercase().as_str(),
+        "auto" | "ibkr" | ""
+    );
     let explicit_odds_provider = args.odds_provider.clone();
     let explicit_odds_market = args.odds_market.clone();
     let mut prediction_markets = Vec::new();
@@ -516,13 +606,13 @@ async fn cmd_finance_timeseries(args: FinanceTimeseriesArgs) -> Result<()> {
     let mut market_inputs: Vec<String> = Vec::new();
     let mut preset_stock_tickers = Vec::new();
     for t in &preset_tickers {
-        if push_timeseries_input(t, &mut prediction_markets, &mut preset_stock_tickers) {
+        if push_timeseries_input(t, true, &mut prediction_markets, &mut preset_stock_tickers) {
             market_inputs.push(t.trim().to_string());
         }
     }
     let mut explicit_stock_tickers = Vec::new();
     for t in &args.tickers {
-        if push_timeseries_input(t, &mut prediction_markets, &mut explicit_stock_tickers) {
+        if push_timeseries_input(t, expand_futures, &mut prediction_markets, &mut explicit_stock_tickers) {
             market_inputs.push(t.trim().to_string());
         }
     }
@@ -546,7 +636,7 @@ async fn cmd_finance_timeseries(args: FinanceTimeseriesArgs) -> Result<()> {
             if t.is_empty() || t.starts_with('#') {
                 continue;
             }
-            if push_timeseries_input(t, &mut prediction_markets, &mut tickers) {
+            if push_timeseries_input(t, expand_futures, &mut prediction_markets, &mut tickers) {
                 market_inputs.push(t.to_string());
             }
         }
@@ -712,9 +802,9 @@ async fn cmd_finance_timeseries(args: FinanceTimeseriesArgs) -> Result<()> {
                 finish_timeseries_response(&mut resp, &requested, granularity);
                 return match args.out {
                     Some(out_path) => {
-                        write_timeseries_out(out_path, &resp, &pm_meta_args)
+                        write_timeseries_out(out_path, &resp, &pm_meta_args, compact)
                     }
-                    None => emit_timeseries_stdout(&resp),
+                    None => emit_timeseries_stdout(&resp, compact),
                 };
             }
             let series = market_series;
@@ -744,8 +834,8 @@ async fn cmd_finance_timeseries(args: FinanceTimeseriesArgs) -> Result<()> {
             finish_timeseries_response(&mut resp, &requested, granularity);
 
             return match args.out {
-                Some(out_path) => write_timeseries_out(out_path, &resp, &pm_meta_args),
-                None => emit_timeseries_stdout(&resp),
+                Some(out_path) => write_timeseries_out(out_path, &resp, &pm_meta_args, compact),
+                None => emit_timeseries_stdout(&resp, compact),
             };
         }
     }
@@ -896,8 +986,9 @@ async fn cmd_finance_timeseries(args: FinanceTimeseriesArgs) -> Result<()> {
                     "provider=cleveland_fed".to_string(),
                     format!("tickers={}", cleveland_tickers.join(",")),
                 ],
+                compact,
             ),
-            None => emit_timeseries_stdout(&resp),
+            None => emit_timeseries_stdout(&resp, compact),
         };
     }
 
@@ -968,8 +1059,9 @@ async fn cmd_finance_timeseries(args: FinanceTimeseriesArgs) -> Result<()> {
                     "provider=rate_path".to_string(),
                     format!("tickers={}", ratepath_tickers.join(",")),
                 ],
+                compact,
             ),
-            None => emit_timeseries_stdout(&resp),
+            None => emit_timeseries_stdout(&resp, compact),
         };
     }
 
@@ -1335,17 +1427,30 @@ async fn cmd_finance_timeseries(args: FinanceTimeseriesArgs) -> Result<()> {
     // response only, BEFORE side merges — so Pyth/Binance error tickers are never
     // mistaken for failed Yahoo tickers, and side-provider series can't be dropped
     // by the rebuild (both were latent bugs of the old sequential ordering).
+    let is_failure =
+        |e: &eli_core::finance::TimeseriesError| !is_timeseries_notice_stage(e.stage.as_deref());
     let auto_fallback_needed = is_auto
         && matches!(resp.provider, eli_core::finance::ProviderKind::Yahoo)
         && (resp.series.is_empty()
             || resp.status.as_deref() == Some("error")
-            || resp.errors.as_ref().map(|e| !e.is_empty()).unwrap_or(false));
+            || resp.errors.iter().flatten().any(is_failure));
     if auto_fallback_needed {
+        // A notice (a contract roll, a bar built from minute bars) belongs to
+        // a ticker that returned: it is kept, and nothing is retried for it.
+        let notices: Vec<eli_core::finance::TimeseriesError> = resp
+            .errors
+            .iter()
+            .flatten()
+            .filter(|e| !is_failure(e))
+            .cloned()
+            .collect();
         let failed_tickers: Vec<String> = resp
             .errors
-            .as_ref()
-            .map(|errs| errs.iter().map(|e| e.ticker.clone()).collect())
-            .unwrap_or_default();
+            .iter()
+            .flatten()
+            .filter(|e| is_failure(e))
+            .map(|e| e.ticker.clone())
+            .collect();
         let valid_tickers: Vec<String> = resp.valid_tickers.clone().unwrap_or_default();
 
         let mut merged_series = Vec::new();
@@ -1396,13 +1501,13 @@ async fn cmd_finance_timeseries(args: FinanceTimeseriesArgs) -> Result<()> {
                 }
                 Err(_) => {
                     // FRED also failed entirely — keep original errors
-                    if let Some(errs) = &resp.errors {
-                        remaining_errors.extend(errs.iter().cloned());
-                    }
+                    remaining_errors
+                        .extend(resp.errors.iter().flatten().filter(|e| is_failure(e)).cloned());
                 }
             }
         }
 
+        remaining_errors.extend(notices);
         if !merged_series.is_empty() {
             // If all data came from FRED (no Yahoo successes), label provider as fred.
             if valid_tickers.is_empty() {
@@ -1632,8 +1737,9 @@ async fn cmd_finance_timeseries(args: FinanceTimeseriesArgs) -> Result<()> {
                 format!("range={}", args.range),
                 format!("granularity={}", args.granularity),
             ],
-        ),
-        None => emit_timeseries_stdout(&resp),
+                compact,
+            ),
+        None => emit_timeseries_stdout(&resp, compact),
     }
 }
 
@@ -1828,6 +1934,9 @@ impl PredictionMarketProvider {
 enum PredictionMarketSide {
     Yes,
     No,
+    /// Best yes bid and best yes ask (Kalshi only): the book, not trades.
+    Bid,
+    Ask,
 }
 
 impl PredictionMarketSide {
@@ -1835,13 +1944,15 @@ impl PredictionMarketSide {
         match self {
             Self::Yes => "yes",
             Self::No => "no",
+            Self::Bid => "bid",
+            Self::Ask => "ask",
         }
     }
 
     fn apply(self, yes_probability: f64) -> f64 {
         let p = yes_probability.clamp(0.0, 1.0);
         match self {
-            Self::Yes => p,
+            Self::Yes | Self::Bid | Self::Ask => p,
             Self::No => (1.0 - p).clamp(0.0, 1.0),
         }
     }
@@ -1992,6 +2103,7 @@ fn expand_futures_curve(root: &str) -> Option<Vec<String>> {
 /// True when it was taken as a prediction market.
 fn push_timeseries_input(
     raw: &str,
+    expand_futures: bool,
     prediction_markets: &mut Vec<PredictionMarketRequest>,
     plain_tickers: &mut Vec<String>,
 ) -> bool {
@@ -2006,7 +2118,11 @@ fn push_timeseries_input(
     // The futures roots are matched in upper case only, on the text as
     // typed: never upper-case it first, or `cl` and `vix` would start to
     // expand into IBKR contracts.
-    if let Some(curve_tickers) = expand_futures_curve(trimmed) {
+    // `B` is Barrick Mining on the NYSE; Brent keeps COIL, BRN and BZ.
+    let curve = (expand_futures && trimmed != "B")
+        .then(|| expand_futures_curve(trimmed))
+        .flatten();
+    if let Some(curve_tickers) = curve {
         // Bare futures root symbol → auto-expand to the full curve
         for t in curve_tickers {
             plain_tickers.push(t);
@@ -2046,6 +2162,16 @@ fn parse_prediction_market_ticker(raw: &str) -> Option<PredictionMarketRequest> 
     // caller's spelling comes back through restore_requested_spelling. A
     // Polymarket id or slug is sent as typed.
     if let Some(rest) = strip_prefix_ignore_case(trimmed, "KALSHI:") {
+        // KALSHI:SERIES:<series>[:NO] expands to every market of the series
+        // that closed in the window.
+        if let Some(name) = strip_prefix_ignore_case(rest, "SERIES:") {
+            let (key, side) = split_prediction_market_side(name)?;
+            return Some(PredictionMarketRequest {
+                provider: PredictionMarketProvider::Kalshi,
+                market: format!("SERIES:{}", key.to_ascii_uppercase()),
+                side,
+            });
+        }
         let (market, side) = split_prediction_market_side(rest)?;
         return Some(PredictionMarketRequest {
             provider: PredictionMarketProvider::Kalshi,
@@ -2158,6 +2284,8 @@ fn parse_prediction_market_side(raw: &str) -> Option<PredictionMarketSide> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "yes" | "y" => Some(PredictionMarketSide::Yes),
         "no" | "n" => Some(PredictionMarketSide::No),
+        "bid" => Some(PredictionMarketSide::Bid),
+        "ask" => Some(PredictionMarketSide::Ask),
         _ => None,
     }
 }
@@ -2376,6 +2504,7 @@ async fn fetch_cleveland_fed_series(
                 candles,
                 source: Some("cleveland_fed".to_string()),
                 upstream_id: Some(upstream),
+                meta: None,
             });
         }
     }
@@ -2578,6 +2707,12 @@ const KALSHI_EVENT_MAX_LEGS: usize = 30;
 
 #[derive(Clone, Default, serde::Deserialize)]
 struct KalshiBidAsk {
+    #[serde(default, alias = "open")]
+    open_dollars: Option<String>,
+    #[serde(default, alias = "low")]
+    low_dollars: Option<String>,
+    #[serde(default, alias = "high")]
+    high_dollars: Option<String>,
     // Live candles say close_dollars; the historical archive says close.
     #[serde(default, alias = "close")]
     close_dollars: Option<String>,
@@ -2643,17 +2778,245 @@ impl KalshiWindow {
         KALSHI_MAX_CANDLES_PER_REQUEST * self.api_interval_minutes * 60
     }
 
-    /// Native candles one ticker needs per page (bounded by the window).
-    fn candles_per_ticker_page(&self) -> i64 {
-        let span = (self.end_ts - self.start_ts).max(1).min(self.page_span_secs());
-        span / (self.api_interval_minutes * 60) + 2
+    /// The part of the window in which a market can have bars. Without facts
+    /// (an event ticker, a typo) that is the whole window.
+    fn clipped(&self, facts: Option<&serde_json::Value>) -> Self {
+        let step = self.api_interval_minutes * 60;
+        let mut out = *self;
+        if let Some(open) = facts.and_then(|f| kalshi_time(f, "open_time")) {
+            out.start_ts = out.start_ts.max(open - step).min(self.end_ts);
+        }
+        if let Some(close) = facts.and_then(|f| kalshi_time(f, "close_time")) {
+            out.end_ts = out.end_ts.min(close + step).max(out.start_ts);
+        }
+        out
+    }
+}
+
+fn kalshi_time(facts: &serde_json::Value, key: &str) -> Option<i64> {
+    let raw = facts.get(key)?.as_str()?;
+    Some(chrono::DateTime::parse_from_rfc3339(raw).ok()?.timestamp())
+}
+
+/// What a settled market paid on YES; None while it is unsettled.
+fn kalshi_yes_payout(facts: &serde_json::Value) -> Option<f64> {
+    let text = |k: &str| facts.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+    if !matches!(text("status"), "determined" | "finalized" | "settled") {
+        return None;
+    }
+    parse_decimal(text("settlement_value_dollars"))
+        .or(match text("result") {
+            "yes" => Some(1.0),
+            "no" => Some(0.0),
+            _ => None,
+        })
+        .map(|v| v.clamp(0.0, 1.0))
+}
+
+/// The facts a series carries beside its candles.
+fn kalshi_series_meta(facts: Option<&serde_json::Value>, side: PredictionMarketSide) -> serde_json::Value {
+    let mut meta = serde_json::Map::new();
+    if let Some(facts) = facts {
+        for (from, to) in [
+            ("title", "title"),
+            ("yes_sub_title", "outcome"),
+            ("status", "status"),
+            ("open_time", "open_time"),
+            ("close_time", "close_time"),
+            ("result", "result"),
+            ("floor_strike", "floor_strike"),
+            ("cap_strike", "cap_strike"),
+            ("expiration_value", "settlement_reference"),
+        ] {
+            if let Some(v) = facts.get(from) {
+                if !v.is_null() && v.as_str() != Some("") {
+                    meta.insert(to.to_string(), v.clone());
+                }
+            }
+        }
+    }
+    if !matches!(side, PredictionMarketSide::Bid | PredictionMarketSide::Ask) {
+        meta.insert("volume_unit".to_string(), "contracts".into());
+    }
+    serde_json::Value::Object(meta)
+}
+
+/// Market facts (open, close, strike, result) for many tickers, live first and
+/// then the archive. Best effort: a ticker without facts is fetched over the
+/// whole window.
+async fn kalshi_market_facts(
+    client: &reqwest::Client,
+    tickers: &[String],
+) -> std::collections::HashMap<String, serde_json::Value> {
+    let mut out = std::collections::HashMap::new();
+    for path in ["markets", "historical/markets"] {
+        let missing: Vec<&str> = tickers
+            .iter()
+            .filter(|t| !out.contains_key(*t))
+            .map(String::as_str)
+            .collect();
+        for chunk in missing.chunks(KALSHI_BATCH_MAX_TICKERS) {
+            let url = format!("{KALSHI_TRADE_API_URL}/{path}");
+            let query = vec![
+                ("tickers", chunk.join(",")),
+                ("limit", "1000".to_string()),
+            ];
+            let Ok(Some(body)) = kalshi_get_json_opt(client, &url, &query, "kalshi markets").await
+            else {
+                return out;
+            };
+            for m in body["markets"].as_array().into_iter().flatten() {
+                if let Some(t) = m["ticker"].as_str() {
+                    out.insert(t.to_string(), m.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Markets of one series that close inside the window, oldest first, with
+/// their facts. Also true when the page limit cut the archive short.
+async fn kalshi_series_markets(
+    client: &reqwest::Client,
+    series: &str,
+    start_ts: i64,
+    end_ts: i64,
+) -> Result<(Vec<serde_json::Value>, bool)> {
+    const MAX_PAGES: usize = 12;
+    let mut found: BTreeMap<(i64, String), serde_json::Value> = BTreeMap::new();
+    let mut cut = false;
+    for path in ["markets", "historical/markets"] {
+        // The archive holds markets settled before a cutoff that moves about
+        // a month behind today.
+        let archive = path != "markets";
+        if archive && start_ts > chrono::Utc::now().timestamp() - 25 * 86_400 {
+            break;
+        }
+        let mut cursor = String::new();
+        for page in 0..=MAX_PAGES {
+            if page == MAX_PAGES {
+                cut = true;
+                break;
+            }
+            let mut query = vec![
+                ("series_ticker", series.to_string()),
+                ("limit", "1000".to_string()),
+            ];
+            if !archive {
+                query.push(("min_close_ts", start_ts.to_string()));
+                query.push(("max_close_ts", end_ts.to_string()));
+            }
+            if !cursor.is_empty() {
+                query.push(("cursor", cursor.clone()));
+            }
+            let url = format!("{KALSHI_TRADE_API_URL}/{path}");
+            let body = kalshi_get_json_opt(client, &url, &query, "kalshi series markets")
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?
+                .unwrap_or_default();
+            let markets = body["markets"].as_array().cloned().unwrap_or_default();
+            let mut oldest = i64::MAX;
+            for m in &markets {
+                let (Some(t), Some(close)) = (m["ticker"].as_str(), kalshi_time(m, "close_time"))
+                else {
+                    continue;
+                };
+                oldest = oldest.min(close);
+                if close > start_ts && close <= end_ts {
+                    found.insert((close, t.to_string()), m.clone());
+                }
+            }
+            cursor = body["cursor"].as_str().unwrap_or_default().to_string();
+            // The archive ignores close-time filters and lists newest first.
+            if markets.is_empty() || cursor.is_empty() || (archive && oldest < start_ts) {
+                break;
+            }
+        }
+    }
+    Ok((found.into_values().collect(), cut))
+}
+
+/// A Kalshi series' fee terms. Kalshi charges takers 0.07 x multiplier x
+/// P x (1 - P) dollars per contract, and on `quadratic_with_maker_fees` series
+/// makers a quarter of that, before it rounds the order's total up.
+#[derive(Clone, Debug)]
+struct KalshiFees {
+    kind: String,
+    multiplier: f64,
+}
+
+impl KalshiFees {
+    fn from_series(series: &serde_json::Value) -> Option<Self> {
+        let kind = series.get("fee_type")?.as_str()?.to_string();
+        kind.starts_with("quadratic").then_some(())?;
+        let multiplier = series.get("fee_multiplier")?.as_f64()?;
+        Some(Self { kind, multiplier })
     }
 
-    /// Tickers per batch call so that tickers × candles stays under the cap.
-    fn tickers_per_call(&self) -> usize {
-        ((KALSHI_MAX_CANDLES_PER_REQUEST / self.candles_per_ticker_page().max(1)).max(1) as usize)
-            .min(KALSHI_BATCH_MAX_TICKERS)
+    fn per_contract(&self, price: f64) -> (f64, f64) {
+        let taker = 0.07 * self.multiplier * price * (1.0 - price);
+        let maker = if self.kind == "quadratic_with_maker_fees" { taker / 4.0 } else { 0.0 };
+        (taker, maker)
     }
+
+    fn json_at(&self, price: Option<f64>) -> serde_json::Value {
+        let mut out = serde_json::json!({
+            "fee_type": self.kind,
+            "fee_multiplier": self.multiplier,
+            "taker_usd_per_contract": format!("0.07 x {} x P x (1-P)", self.multiplier),
+        });
+        if let Some(p) = price {
+            let (taker, maker) = self.per_contract(p);
+            let round = |v: f64| (v * 1e6).round() / 1e6;
+            out["at_price"] = serde_json::json!({
+                "price": p, "taker_usd": round(taker), "maker_usd": round(maker),
+            });
+        }
+        out
+    }
+}
+
+async fn kalshi_series_fees(client: &reqwest::Client, series: &str) -> Option<KalshiFees> {
+    let url = format!("{KALSHI_TRADE_API_URL}/series/{series}");
+    let body = kalshi_get_json_opt(client, &url, &[], "kalshi series").await.ok()??;
+    KalshiFees::from_series(body.get("series").unwrap_or(&body))
+}
+
+/// Split markets into batch calls under Kalshi's 10k-candle cap, which counts
+/// the whole requested window for every ticker. Markets alive at about the
+/// same time go together, so a day of 15-minute markets takes a few calls.
+fn kalshi_candle_groups(
+    mut legs: Vec<(String, KalshiWindow)>,
+) -> Vec<(Vec<String>, KalshiWindow)> {
+    legs.sort_by_key(|(_, w)| (w.start_ts, w.end_ts));
+    let mut groups: Vec<(Vec<String>, KalshiWindow)> = Vec::new();
+    for (ticker, w) in legs {
+        if let Some((members, span)) = groups.last_mut() {
+            let mut merged = *span;
+            merged.end_ts = merged.end_ts.max(w.end_ts);
+            let secs = (merged.end_ts - merged.start_ts).max(1).min(merged.page_span_secs());
+            let per_ticker = secs / (merged.api_interval_minutes * 60) + 2;
+            let n = members.len() as i64 + 1;
+            if n as usize <= KALSHI_BATCH_MAX_TICKERS
+                && n * per_ticker <= KALSHI_MAX_CANDLES_PER_REQUEST
+            {
+                members.push(ticker);
+                *span = merged;
+                continue;
+            }
+        }
+        groups.push((vec![ticker], w));
+    }
+    groups
+}
+
+/// Live candles by market, and the markets left without any when a request
+/// failed, each with its reason.
+#[derive(Default)]
+struct KalshiLiveCandles {
+    candles: std::collections::HashMap<String, Vec<KalshiCandle>>,
+    failed: BTreeMap<String, String>,
 }
 
 fn kalshi_window(
@@ -2706,15 +3069,17 @@ fn kalshi_ts_client() -> Result<reqwest::Client> {
         .context("init kalshi candlestick client")
 }
 
-/// Live candles for many markets: the batch endpoint, chunked so each call
+/// Live candles for many markets: the batch endpoint, grouped so each call
 /// stays under Kalshi's 10k-candle cap, paged over time. A market absent
-/// from the map was unknown to the live endpoint (settled before the
-/// historical cutoff, an event ticker, or a typo).
+/// from both maps was unknown to the live endpoint (settled before the
+/// historical cutoff, an event ticker, or a typo). After a rate limit the
+/// rest is not asked for; what was already read is kept.
 async fn kalshi_fetch_live_candles(
     client: &reqwest::Client,
     tickers: &[String],
     w: &KalshiWindow,
-) -> Result<std::collections::HashMap<String, Vec<KalshiCandle>>> {
+    facts: &std::collections::HashMap<String, serde_json::Value>,
+) -> KalshiLiveCandles {
     #[derive(serde::Deserialize)]
     struct BatchResp {
         #[serde(default)]
@@ -2727,14 +3092,22 @@ async fn kalshi_fetch_live_candles(
         candlesticks: Vec<KalshiCandle>,
     }
 
-    let mut out: std::collections::HashMap<String, Vec<KalshiCandle>> =
-        std::collections::HashMap::new();
+    let mut out = KalshiLiveCandles::default();
+    let mut stopped: Option<String> = None;
     let interval_s = w.api_interval_minutes.to_string();
-    for chunk in tickers.chunks(w.tickers_per_call()) {
-        let joined = chunk.join(",");
-        let mut page_start = w.start_ts;
-        while page_start <= w.end_ts {
-            let page_end = (page_start + w.page_span_secs() - 1).min(w.end_ts);
+    let legs = tickers
+        .iter()
+        .map(|t| (t.clone(), w.clipped(facts.get(t))))
+        .collect();
+    for (members, span) in kalshi_candle_groups(legs) {
+        if let Some(message) = &stopped {
+            out.failed.extend(members.into_iter().map(|t| (t, message.clone())));
+            continue;
+        }
+        let joined = members.join(",");
+        let mut page_start = span.start_ts;
+        while page_start <= span.end_ts {
+            let page_end = (page_start + w.page_span_secs() - 1).min(span.end_ts);
             let mut query = vec![
                 ("market_tickers", joined.clone()),
                 ("start_ts", page_start.to_string()),
@@ -2745,22 +3118,39 @@ async fn kalshi_fetch_live_candles(
             // no quote change), so seed the window with the last real bar
             // before it: Kalshi prepends a synthetic bar whose `previous` is
             // that bar's close.
-            if w.minute_path && page_start == w.start_ts {
+            if w.minute_path && page_start == span.start_ts {
                 query.push(("include_latest_before_start", "true".to_string()));
             }
-            let body = kalshi_get_json_opt(client, KALSHI_CANDLESTICKS_URL, &query, "kalshi candlesticks")
-                .await
-                .map_err(|e| anyhow::anyhow!(e))?
-                .unwrap_or_default();
-            let parsed: BatchResp =
-                serde_json::from_value(body).context("parse kalshi candlesticks response")?;
-            for m in parsed.markets {
-                out.entry(m.market_ticker).or_default().extend(m.candlesticks);
+            let page =
+                kalshi_get_json_opt(client, KALSHI_CANDLESTICKS_URL, &query, "kalshi candlesticks")
+                    .await
+                    .and_then(|body| {
+                        serde_json::from_value::<BatchResp>(
+                            body.unwrap_or_else(|| serde_json::json!({})),
+                        )
+                        .map_err(|e| format!("parse kalshi candlesticks response: {e}"))
+                    });
+            match page {
+                Ok(parsed) => {
+                    for m in parsed.markets {
+                        out.candles.entry(m.market_ticker).or_default().extend(m.candlesticks);
+                    }
+                }
+                Err(message) => {
+                    if message.contains("rate limiting") {
+                        stopped = Some(message.clone());
+                    }
+                    for t in &members {
+                        out.candles.remove(t);
+                        out.failed.insert(t.clone(), message.clone());
+                    }
+                    break;
+                }
             }
             page_start = page_end + 1;
         }
     }
-    Ok(out)
+    out
 }
 
 /// Candles from the historical archive (markets settled before Kalshi's
@@ -2868,9 +3258,56 @@ fn kalshi_series_from_candles(
     w: &KalshiWindow,
     start: chrono::DateTime<chrono::Utc>,
     end: chrono::DateTime<chrono::Utc>,
+    facts: Option<&serde_json::Value>,
 ) -> Result<eli_core::finance::TickerSeries> {
+    // Nothing trades after the close. Kalshi still sends a bar for the next
+    // minute with an emptied book (bid 0, ask 1), whose midpoint is no price.
+    let close = facts
+        .and_then(|f| kalshi_time(f, "close_time"))
+        .and_then(|t| chrono::DateTime::<chrono::Utc>::from_timestamp(t, 0));
+    if let Some(close) = close.filter(|c| *c < start) {
+        anyhow::bail!(
+            "market {market_ticker} closed at {}, before the requested window",
+            close.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        );
+    }
+    let window_end = end;
+    let end = close.map_or(end, |c| c.min(end));
+    let native_step = w.api_interval_minutes * 60;
+    let book_side = matches!(req.side, PredictionMarketSide::Bid | PredictionMarketSide::Ask);
+
     let mut bars: Vec<KalshiBar> = Vec::new();
     for kc in raw_candles {
+        if close.is_some_and(|c| kc.end_period_ts - native_step >= c.timestamp()) {
+            continue;
+        }
+        if book_side {
+            let quotes = match req.side {
+                PredictionMarketSide::Bid => kc.yes_bid.as_ref(),
+                _ => kc.yes_ask.as_ref(),
+            };
+            let price = |v: Option<&String>| v.and_then(|v| parse_decimal(v));
+            let Some(c) = quotes.and_then(|q| price(q.close_dollars.as_ref())) else {
+                continue;
+            };
+            // A bid of 0 or an ask of 1 means that side of the book is empty.
+            if (matches!(req.side, PredictionMarketSide::Bid) && c <= 0.0) || c >= 1.0 {
+                continue;
+            }
+            let of = |pick: fn(&KalshiBidAsk) -> Option<&String>| {
+                quotes.and_then(|q| price(pick(q))).unwrap_or(c)
+            };
+            bars.push(KalshiBar {
+                end_ts: kc.end_period_ts,
+                o: of(|q| q.open_dollars.as_ref()),
+                h: of(|q| q.high_dollars.as_ref()),
+                l: of(|q| q.low_dollars.as_ref()),
+                c,
+                v: None,
+                traded: true,
+            });
+            continue;
+        }
         let traded_close = kc
             .price
             .as_ref()
@@ -2888,6 +3325,7 @@ fn kalshi_series_from_candles(
                         .and_then(|v| v.close_dollars.as_deref())
                         .and_then(parse_decimal),
                 ) {
+                    (Some(bid), Some(ask)) if bid <= 0.0 && ask >= 1.0 => None,
                     (Some(bid), Some(ask)) => Some((bid + ask) * 0.5),
                     (Some(v), None) | (None, Some(v)) => Some(v),
                     (None, None) => None,
@@ -2937,17 +3375,10 @@ fn kalshi_series_from_candles(
         });
     }
 
-    if bars.is_empty() {
-        anyhow::bail!(
-            "no usable kalshi candlesticks found for market {} in requested window",
-            market_ticker
-        );
-    }
-
     bars.sort_by_key(|b| (b.end_ts, !b.traded));
     bars.dedup_by_key(|b| b.end_ts);
 
-    let candles: Vec<eli_core::finance::Candle> = if w.minute_path {
+    let mut candles: Vec<eli_core::finance::Candle> = if w.minute_path {
         // Native 1m and resampled 5m/15m/30m share one path: start-of-bar
         // stamps on absolute UTC boundaries, gaps carried forward.
         resample_kalshi_minute_bars(&bars, w.requested_seconds, start, end)
@@ -2981,6 +3412,32 @@ fn kalshi_series_from_candles(
         candles
     };
 
+    // A settled market ends at its payout: as its own point at the close, or
+    // in the last bar when that bar already runs to the close or past it.
+    if let (Some(payout), Some(close), false) =
+        (facts.and_then(kalshi_yes_payout), close, book_side)
+    {
+        if close <= window_end {
+            let payout = req.side.apply(payout);
+            match candles.last_mut() {
+                Some(last) if last.t >= close => {
+                    last.c = payout;
+                    last.h = last.h.max(payout);
+                    last.l = last.l.min(payout);
+                }
+                _ => candles.push(eli_core::finance::Candle {
+                    t: close,
+                    o: payout,
+                    h: payout,
+                    l: payout,
+                    c: payout,
+                    v: Some(0.0),
+                    kind: None,
+                }),
+            }
+        }
+    }
+
     if candles.is_empty() {
         anyhow::bail!(
             "no usable kalshi candlesticks found for market {} in requested window",
@@ -2997,7 +3454,88 @@ fn kalshi_series_from_candles(
         candles,
         source: Some("kalshi".to_string()),
         upstream_id: Some(market_ticker.to_string()),
+        meta: Some(kalshi_series_meta(facts, req.side)),
     })
+}
+
+/// Markets one KALSHI:SERIES: request may return: two days of a 15-minute
+/// series.
+const KALSHI_SERIES_MAX_LEGS: usize = 200;
+
+/// Replace each KALSHI:SERIES:<series> request by one request per market that
+/// closes in the window, and keep those markets' facts. A notice says what
+/// came back, how the legs are marked, and the series' fees.
+async fn expand_kalshi_series(
+    client: &reqwest::Client,
+    requests: &[PredictionMarketRequest],
+    w: &KalshiWindow,
+    facts: &mut std::collections::HashMap<String, serde_json::Value>,
+    errors: &mut Vec<eli_core::finance::TimeseriesError>,
+) -> Vec<PredictionMarketRequest> {
+    let mut out = Vec::new();
+    for req in requests {
+        let Some(name) = req.market.strip_prefix("SERIES:") else {
+            out.push(req.clone());
+            continue;
+        };
+        let mut note = |stage: &str, message: String| {
+            errors.push(eli_core::finance::TimeseriesError {
+                ticker: prediction_market_request_label(req),
+                stage: Some(stage.to_string()),
+                message,
+            });
+        };
+        let (markets, cut) = match kalshi_series_markets(client, name, w.start_ts, w.end_ts).await {
+            Ok(found) => found,
+            Err(e) => {
+                note("kalshi", e.to_string());
+                continue;
+            }
+        };
+        if markets.is_empty() {
+            note(
+                "kalshi",
+                format!("no market of series {name} closed in this window (series names come from finance_odds markets[].series_ticker, such as KXBTC15M)"),
+            );
+            continue;
+        }
+        let total = markets.len();
+        let mut message = format!(
+            "{total} markets of {name} closed in the window; each series has its strike, result, open and close time in meta."
+        );
+        if total > KALSHI_SERIES_MAX_LEGS {
+            // The next window starts after this close, so nothing repeats.
+            let last = markets[KALSHI_SERIES_MAX_LEGS - 1]["close_time"].as_str().unwrap_or("?");
+            message = format!(
+                "{total} markets of {name} closed in the window; returned the first {KALSHI_SERIES_MAX_LEGS}, through {last}. Ask again with start={last} for the next ones."
+            );
+        }
+        if cut {
+            message.push_str(" The archive was not read to the start of the window, so older markets are missing: use a later start.");
+        }
+        if let Some(fees) = kalshi_series_fees(client, name).await {
+            message.push_str(&format!(
+                " Fees: {} with multiplier {}, so a taker pays 0.07 x {} x P x (1-P) dollars per contract{}.",
+                fees.kind,
+                fees.multiplier,
+                fees.multiplier,
+                if fees.kind == "quadratic_with_maker_fees" { " and a maker a quarter of that" } else { " and a maker nothing" },
+            ));
+        }
+        note("kalshi_event_legs", message);
+        for m in markets.into_iter().take(KALSHI_SERIES_MAX_LEGS) {
+            let Some(ticker) = m["ticker"].as_str().map(str::to_string) else {
+                continue;
+            };
+            out.push(PredictionMarketRequest {
+                provider: PredictionMarketProvider::Kalshi,
+                market: ticker.clone(),
+                side: req.side,
+            });
+            facts.insert(ticker, m);
+        }
+    }
+    out
 }
 
 /// Every Kalshi request in one pass: live markets through the batch endpoint
@@ -3039,19 +3577,22 @@ async fn fetch_kalshi_series_batch(
         }
     };
 
+    let mut facts: std::collections::HashMap<String, serde_json::Value> =
+        std::collections::HashMap::new();
+    let requests = expand_kalshi_series(&client, requests, &w, &mut facts, &mut errors).await;
     let mut tickers: Vec<String> = Vec::new();
-    for req in requests {
+    for req in &requests {
         if !tickers.contains(&req.market) {
             tickers.push(req.market.clone());
         }
     }
-    let mut live = match kalshi_fetch_live_candles(&client, &tickers, &w).await {
-        Ok(map) => map,
-        Err(e) => {
-            fail_all(&mut errors, format!("kalshi candlesticks: {e}"));
-            return (series, errors);
-        }
-    };
+    let without_facts: Vec<String> =
+        tickers.iter().filter(|t| !facts.contains_key(*t)).cloned().collect();
+    facts.extend(kalshi_market_facts(&client, &without_facts).await);
+    let KalshiLiveCandles {
+        candles: mut live,
+        mut failed,
+    } = kalshi_fetch_live_candles(&client, &tickers, &w, &facts).await;
 
     // Ids the live endpoint did not return: archive, then event expansion.
     let mut archived: std::collections::HashMap<String, Vec<KalshiCandle>> =
@@ -3059,19 +3600,28 @@ async fn fetch_kalshi_series_batch(
     let mut expanded: std::collections::HashMap<String, (Vec<String>, usize)> =
         std::collections::HashMap::new();
     let mut unknown: HashSet<String> = HashSet::new();
+    let mut stopped: Option<String> = None;
     for ticker in tickers.iter().filter(|t| !live.contains_key(*t)) {
-        match kalshi_fetch_historical_candles(&client, ticker, &w).await {
+        if failed.contains_key(ticker) {
+            continue;
+        }
+        if let Some(message) = &stopped {
+            failed.insert(ticker.clone(), message.clone());
+            continue;
+        }
+        let span = w.clipped(facts.get(ticker));
+        match kalshi_fetch_historical_candles(&client, ticker, &span).await {
             Ok(Some(candles)) => {
                 archived.insert(ticker.clone(), candles);
                 continue;
             }
             Ok(None) => {}
             Err(e) => {
-                errors.push(eli_core::finance::TimeseriesError {
-                    ticker: format!("KALSHI:{ticker}"),
-                    stage: Some("kalshi_historical".to_string()),
-                    message: e.to_string(),
-                });
+                let message = e.to_string();
+                if message.contains("rate limiting") {
+                    stopped = Some(message.clone());
+                }
+                failed.insert(ticker.clone(), message);
                 continue;
             }
         }
@@ -3083,11 +3633,11 @@ async fn fetch_kalshi_series_batch(
                 unknown.insert(ticker.clone());
             }
             Err(e) => {
-                errors.push(eli_core::finance::TimeseriesError {
-                    ticker: format!("KALSHI:{ticker}"),
-                    stage: Some("kalshi_event".to_string()),
-                    message: e.to_string(),
-                });
+                let message = e.to_string();
+                if message.contains("rate limiting") {
+                    stopped = Some(message.clone());
+                }
+                failed.insert(ticker.clone(), message);
             }
         }
     }
@@ -3105,17 +3655,23 @@ async fn fetch_kalshi_series_batch(
         v
     };
     if !leg_tickers.is_empty() {
-        match kalshi_fetch_live_candles(&client, &leg_tickers, &w).await {
-            Ok(map) => live.extend(map),
-            Err(e) => errors.push(eli_core::finance::TimeseriesError {
-                ticker: "KALSHI:event_legs".to_string(),
-                stage: Some("kalshi".to_string()),
-                message: format!("kalshi candlesticks: {e}"),
-            }),
-        }
+        facts.extend(kalshi_market_facts(&client, &leg_tickers).await);
+        let found = kalshi_fetch_live_candles(&client, &leg_tickers, &w, &facts).await;
+        live.extend(found.candles);
+        failed.extend(found.failed);
         for leg in leg_tickers.iter().filter(|l| !live.contains_key(*l)) {
-            if let Ok(Some(candles)) = kalshi_fetch_historical_candles(&client, leg, &w).await {
-                archived.insert(leg.clone(), candles);
+            if failed.contains_key(leg) {
+                continue;
+            }
+            let span = w.clipped(facts.get(leg));
+            match kalshi_fetch_historical_candles(&client, leg, &span).await {
+                Ok(Some(candles)) => {
+                    archived.insert(leg.clone(), candles);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    failed.insert(leg.clone(), e.to_string());
+                }
             }
         }
     }
@@ -3125,7 +3681,11 @@ async fn fetch_kalshi_series_batch(
                     raw: Vec<KalshiCandle>,
                     series: &mut Vec<eli_core::finance::TickerSeries>,
                     errors: &mut Vec<eli_core::finance::TimeseriesError>| {
-        match kalshi_series_from_candles(req, market, raw, &w, start, end) {
+        let built = match failed.get(market) {
+            Some(message) => Err(anyhow::anyhow!(message.clone())),
+            None => kalshi_series_from_candles(req, market, raw, &w, start, end, facts.get(market)),
+        };
+        match built {
             Ok(s) => series.push(s),
             Err(e) => errors.push(eli_core::finance::TimeseriesError {
                 ticker: format!("KALSHI:{}:{}", market, req.side.as_str().to_ascii_uppercase()),
@@ -3134,9 +3694,11 @@ async fn fetch_kalshi_series_batch(
             }),
         }
     };
-    for req in requests {
+    for req in &requests {
         let ticker = req.market.as_str();
-        if let Some(raw) = live.get(ticker).or_else(|| archived.get(ticker)) {
+        if failed.contains_key(ticker) {
+            push(req, ticker, Vec::new(), &mut series, &mut errors);
+        } else if let Some(raw) = live.get(ticker).or_else(|| archived.get(ticker)) {
             push(req, ticker, raw.clone(), &mut series, &mut errors);
         } else if let Some((legs, total)) = expanded.get(ticker) {
             for leg in legs {
@@ -3581,6 +4143,10 @@ fn is_fred_ticker(ticker: &str) -> bool {
         .or_else(|| t_trimmed.strip_prefix("fred:"))
         .unwrap_or(t_trimmed);
     if t.is_empty() || t.len() < 2 {
+        return false;
+    }
+    // USDVND is an exchange rate at Yahoo, not a FRED series.
+    if t == t_trimmed && eli_core::finance::currency_pair_symbol(t).is_some() {
         return false;
     }
     // Pyth tickers handled separately
@@ -4135,6 +4701,7 @@ async fn fetch_ratepath_single_series(
         candles,
         source: Some("rate_path".to_string()),
         upstream_id: Some(upstream_id),
+        meta: None,
     })
 }
 
@@ -4280,17 +4847,123 @@ mod timeseries_tests {
         }
     }
 
+    fn batch_size(w: KalshiWindow) -> usize {
+        let legs = (0..150).map(|i| (format!("M{i}"), w)).collect();
+        kalshi_candle_groups(legs)[0].0.len()
+    }
+
+    #[test]
+    fn a_day_of_15_minute_markets_takes_a_few_calls() {
+        let day = kalshi_window(utc(T0), utc(T0 + 86_400), eli_core::finance::Span::parse("1m").unwrap()).unwrap();
+        let legs = (0..96)
+            .map(|i| {
+                let facts = serde_json::json!({
+                    "open_time": utc(T0 + i * 900).to_rfc3339(),
+                    "close_time": utc(T0 + (i + 1) * 900).to_rfc3339(),
+                });
+                (format!("M{i}"), day.clipped(Some(&facts)))
+            })
+            .collect();
+        let groups = kalshi_candle_groups(legs);
+        assert!(groups.len() <= 5, "{}", groups.len());
+        assert_eq!(groups.iter().map(|(m, _)| m.len()).sum::<usize>(), 96);
+        for (members, w) in &groups {
+            assert!(members.len() as i64 * ((w.end_ts - w.start_ts) / 60) <= 10_000);
+        }
+    }
+
+    #[test]
+    fn a_settled_market_stops_at_its_close_and_pays_out() {
+        let candle = |minute: i64, close: Option<&str>, bid: &str, ask: &str| -> KalshiCandle {
+            serde_json::from_value(serde_json::json!({
+                "end_period_ts": T0 + 60 * minute,
+                "price": {"close_dollars": close, "previous_dollars": "0.9990"},
+                "volume_fp": "5.00",
+                "yes_bid": {"close_dollars": bid}, "yes_ask": {"close_dollars": ask}
+            }))
+            .unwrap()
+        };
+        // Open for 3 minutes; the bar after the close has an emptied book.
+        let raw = || vec![
+            candle(1, Some("0.5000"), "0.4900", "0.5100"),
+            candle(3, Some("0.9990"), "0.9980", "1.0000"),
+            candle(4, None, "0.0000", "1.0000"),
+        ];
+        let facts = serde_json::json!({
+            "open_time": utc(T0).to_rfc3339(), "close_time": utc(T0 + 180).to_rfc3339(),
+            "status": "finalized", "result": "yes", "settlement_value_dollars": "1.0000",
+            "floor_strike": 58965.47,
+        });
+        let end = T0 + 86_400;
+        let w = kalshi_window(utc(T0), utc(end), eli_core::finance::Span::parse("1m").unwrap()).unwrap();
+        let run = |t: &str, facts: Option<&serde_json::Value>| {
+            let req = parse_prediction_market_ticker(t).unwrap();
+            kalshi_series_from_candles(&req, "KXBTC15M-X-00", raw(), &w, utc(T0), utc(end), facts).unwrap()
+        };
+        let points = |s: &eli_core::finance::TickerSeries| -> Vec<(i64, f64)> {
+            s.candles.iter().map(|c| ((c.t.timestamp() - T0) / 60, c.c)).collect()
+        };
+        let yes = run("KXBTC15M-X-00", Some(&facts));
+        assert_eq!(points(&yes), [(0, 0.5), (1, 0.5), (2, 0.999), (3, 1.0)]);
+        let meta = yes.meta.unwrap();
+        assert_eq!((meta["result"].as_str(), meta["volume_unit"].as_str()), (Some("yes"), Some("contracts")));
+        assert_eq!(points(&run("KXBTC15M-X-00:NO", Some(&facts))).last(), Some(&(3, 0.0)));
+        assert_eq!(points(&run("KXBTC15M-X-00:BID", Some(&facts))), [(0, 0.49), (1, 0.49), (2, 0.998)]);
+        // Without facts the emptied book still never reads as 50%.
+        assert!(run("KXBTC15M-X-00", None).candles.iter().skip(2).all(|c| c.c == 0.999));
+    }
+
+    #[test]
+    fn a_series_request_and_fees_are_understood() {
+        let req = parse_prediction_market_ticker("kalshi:series:kxbtc15m:no").unwrap();
+        assert_eq!(req.market, "SERIES:KXBTC15M");
+        assert!(matches!(req.side, PredictionMarketSide::No));
+        let fees = KalshiFees::from_series(&serde_json::json!({
+            "fee_type": "quadratic_with_maker_fees", "fee_multiplier": 1
+        }))
+        .unwrap();
+        let (taker, maker) = fees.per_contract(0.5);
+        assert!((taker - 0.0175).abs() < 1e-12 && (maker - 0.004375).abs() < 1e-12);
+    }
+
+    #[test]
+    fn repeated_errors_become_one_entry() {
+        let message = "kalshi candlesticks failed: Kalshi is rate limiting this machine, so requests to it are paused for 22s (until 1:00).";
+        let mut errors: serde_json::Value = (0..96)
+            .map(|i| serde_json::json!({"ticker": format!("T{i}"), "stage": "kalshi", "message": message}))
+            .chain([serde_json::json!({"ticker": "X", "message": "other"})])
+            .collect();
+        group_repeated_errors(&mut errors);
+        assert_eq!(errors.as_array().unwrap().len(), 2);
+        assert_eq!(errors[0]["tickers"].as_array().unwrap().len(), 96);
+        assert_eq!(errors[0]["retry_after_seconds"], 22);
+        assert_eq!(errors[1]["ticker"], "X");
+    }
+
+    #[test]
+    fn b_is_barrick_and_a_forced_provider_keeps_the_stock() {
+        let plain = |t: &str, expand: bool| {
+            let (mut pm, mut out) = (Vec::new(), Vec::new());
+            push_timeseries_input(t, expand, &mut pm, &mut out);
+            out
+        };
+        assert_eq!(plain("B", true), ["B"]);
+        assert_eq!(plain("CL", false), ["CL"]);
+        assert!(plain("CL", true)[0].starts_with("IBKR:FUT:CL:NYMEX:"));
+        assert!(plain("BRN", true)[0].starts_with("IBKR:FUT:BRN:IPE:"));
+    }
+
     #[test]
     fn kalshi_window_sizes_batches_under_the_candle_cap() {
         let start = utc(T0);
         let w = kalshi_window(start, start + chrono::Duration::days(14), eli_core::finance::Span::parse("1h").unwrap()).unwrap();
         assert_eq!(w.api_interval_minutes, 60);
         // 14d of hourly bars ≈ 338 per ticker → 26 tickers per call.
-        assert_eq!(w.tickers_per_call(), 26);
+        assert_eq!(batch_size(w), 26);
         let w = kalshi_window(start, start + chrono::Duration::days(1), eli_core::finance::Span::parse("1d").unwrap()).unwrap();
-        assert_eq!(w.tickers_per_call(), KALSHI_BATCH_MAX_TICKERS);
+        assert_eq!(batch_size(w), KALSHI_BATCH_MAX_TICKERS);
         let w = kalshi_window(start, start + chrono::Duration::days(30), eli_core::finance::Span::parse("1m").unwrap()).unwrap();
-        assert_eq!(w.tickers_per_call(), 1);
+        assert_eq!(batch_size(w), 1);
         assert!(kalshi_window(start, start + chrono::Duration::days(400), eli_core::finance::Span::parse("1m").unwrap()).is_err());
     }
 
@@ -4314,7 +4987,7 @@ mod timeseries_tests {
         assert_eq!(archived.volume_contracts(), Some(403304.33));
         let req = parse_prediction_market_ticker("KXFEDDECISION-26JUL-H0").unwrap();
         let w = kalshi_window(utc(T0), utc(T0 + 7200), eli_core::finance::Span::parse("1h").unwrap()).unwrap();
-        let s = kalshi_series_from_candles(&req, "KXFEDDECISION-26JUL-H0", vec![archived, live], &w, utc(T0), utc(T0 + 7200)).unwrap();
+        let s = kalshi_series_from_candles(&req, "KXFEDDECISION-26JUL-H0", vec![archived, live], &w, utc(T0), utc(T0 + 7200), None).unwrap();
         assert_eq!(s.ticker, "KALSHI:KXFEDDECISION-26JUL-H0:YES");
         assert_eq!(s.candles.len(), 2);
         assert_eq!((s.candles[0].o, s.candles[0].h, s.candles[0].l, s.candles[0].c), (0.74, 0.75, 0.73, 0.75));

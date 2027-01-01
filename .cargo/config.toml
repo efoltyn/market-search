@@ -1,0 +1,6 @@
+# C code in the dependencies (ring, zstd) must run on any x86-64 processor.
+# The Linux release runner's compiler targeted newer ones, and v0.6.2 and
+# v0.6.3 died with "Illegal instruction" on machines without AVX2 and BMI.
+# The libraries still pick faster code at run time where the CPU has it.
+[env]
+CFLAGS_x86_64_unknown_linux_gnu = { value = "-march=x86-64 -mtune=generic", force = true }
