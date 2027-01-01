@@ -60,7 +60,9 @@ fn fail_fast_ms() -> u64 {
         FAIL_FAST_MS
     }
 }
-const MAX_GATE_RETRIES: u32 = 2;
+/// One more than the refusals that start a pause, so that the request goes out
+/// again once the pause is over.
+const MAX_GATE_RETRIES: u32 = REFUSALS_BEFORE_PAUSE;
 const MAX_COOLDOWN_MS: u64 = 600_000;
 /// A slot further out than this is a leftover from a dead process or a clock
 /// change, not a queue.
@@ -531,6 +533,16 @@ impl VenueSend for reqwest::RequestBuilder {
                             pending = Some(copy);
                             continue;
                         }
+                    }
+                    if too_many {
+                        // Say how long the host stays paused, which the venue
+                        // itself may not.
+                        let left = tokio::task::spawn_blocking(move || {
+                            with_state(rule, |state, now| state.cool_until_ms.saturating_sub(now))
+                        })
+                        .await
+                        .unwrap_or_default();
+                        return Ok(paused_response(&url, rule, left.max(1000)));
                     }
                     return Ok(resp);
                 }
