@@ -53,6 +53,12 @@ codex plugin marketplace add efoltyn/market-search && codex plugin add market-se
 gemini extensions install https://github.com/efoltyn/market-search                                         # Gemini CLI
 ```
 
+**Skill only**, for an agent that already has the binary:
+
+```bash
+npx skills add efoltyn/market-search
+```
+
 **Claude app only:** open [market-search.mcpb](https://github.com/efoltyn/market-search/releases/latest/download/market-search.mcpb) to install it as a Claude Desktop extension (Mac and Windows).
 
 **Or let your AI set it up.** Paste this into Claude Code, Codex or another coding agent:
